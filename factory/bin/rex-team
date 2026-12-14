@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""rex-team — spawn a bean's team, and dissolve it with everything it left (app4-eepa, add-ephemeral-bean-teams).
+
+  rex-team spawn <bean> [--coder ROLE]   one window + worktree per member, named <bean>-<role>
+  rex-team dissolve <bean> [--abandon]   stop members, remove worktrees, branches and state, clear the reviewers
+  rex-team send <bean> <role> <file>     send a prompt file's path to one member (guarded delivery, never pasted)
+  rex-team park <bean>                   stop a READY team's seats and free its slot; keeps worktrees, branches and evidence
+  rex-team review <reviewer> <file>      send a prompt file's path to one standing reviewer (opus, sol or carbon)
+  rex-team goal <bean>                   give the team's lead seat (Sonnet) a /goal to take the bean to READY
+  rex-team start <bean> [--coder ROLE]   spawn, then goal
+  rex-team run <bean> [--self ROLE]      run the spec stage: requirements, two reviews, one revision (stops for the founder);
+                                         with --self, tasks for that seat come back as a prompt file to do yourself (exit 4)
+  rex-team list                          teams and what would block each dissolve
+
+Env: REX_TEAM_HOST_ENV (default ~/.config/rex-fleet/env), REX_TEAM_REX_FLEET (default: rex-fleet beside this script),
+     REX_FLEET_STATE, FLEET_ROOT, REX_FLEET_WT.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'lib'))
+
+import fleet_foreman as ff  # noqa: E402
+import fleet_pipeline as fp  # noqa: E402
+import fleet_team as ft  # noqa: E402
+import shutil  # noqa: E402
+import time  # noqa: E402
+
+
+def host_env():
+    path = Path(os.environ.get('REX_TEAM_HOST_ENV') or Path.home() / '.config/rex-fleet/env')
+    try:
+        text = path.read_text()
+    except OSError as err:
+        raise ft.TeamError(f'cannot read {path}: {err.strerror}; install config/env.factory there') from err
+    out = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition('=')
+        if sep and key.isidentifier():
+            parts = shlex.split(value)
+            out[key] = parts[0] if parts else ''
+    return out
+
+
+class Ctx:
+    def __init__(self):
+        self.env = host_env()
+        root = os.environ.get('FLEET_ROOT') or self.env.get('FLEET_ROOT') or ''
+        if not root:
+            raise ft.TeamError('FLEET_ROOT is not set and the host env file has none')
+        self.root = Path(root)
+        self.state = Path(os.environ.get('REX_FLEET_STATE') or Path.home() / '.local/state/rex-fleet')
+        self.wt = Path(os.environ.get('REX_FLEET_WT') or Path.home() / '.rex-fleet/worktrees' / self.root.name)
+        self.rexfleet = os.environ.get('REX_TEAM_REX_FLEET') or str(HERE / 'rex-fleet')
+        self.session = self.env.get('FLEET_REX_SESSION', 'factory')
+        self.standing = [t.partition(':')[0] for t in self.env.get('FLEET_ROSTER', '').split()]
+
+    def run_fleet(self, roster, pins, *args, check=True, session=None):
+        # A team with its own Rex session passes it here; its watch tab then shows only that team's seats.
+        env = dict(os.environ, REX_FLEET=roster, REX_FLEET_SESSION=session or self.session, FLEET_ROOT=str(self.root),
+                   REX_FLEET_SEAT_MODELS=pins,
+                   REX_FLEET_WATCH_BASE=self.env.get('FLEET_ROSTER', ''))
+        if session and session != self.session:
+            env['REX_FLEET_WATCH_ONLY'] = '1'
+        prefix = self.env.get('FLEET_PATH_PREFIX')
+        if prefix:
+            env['PATH'] = prefix + ':' + env.get('PATH', '')
+        result = subprocess.run([self.rexfleet, *args], env=env, capture_output=True, text=True)
+        if check and result.returncode != 0:
+            raise ft.TeamError(f"rex-fleet {' '.join(args)} failed: {(result.stderr or result.stdout).strip()[-300:]}")
+        return result
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', '-C', str(cwd or self.root), *args], capture_output=True, text=True)
+
+
+def seat_states(ctx, roster, session=None):
+    """{seat: state} from rex-fleet status; a seat it cannot read is 'unknown', which blocks nothing but is reported."""
+    result = ctx.run_fleet(roster, '', 'status', check=False, session=session)
+    states = {}
+    for line in result.stdout.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 3:
+            states[cols[0]] = cols[2]
+    return states
+
+
+def measure(ctx, member, state):
+    path = ctx.wt / member['seat']
+    row = {'seat': member['seat'], 'state': state, 'dirty': 0, 'ahead': 0}
+    if not path.is_dir():
+        return row  # already gone: nothing to lose
+    dirty = ctx.git('status', '--porcelain', cwd=path)
+    ahead = ctx.git('rev-list', '--count', 'origin/main..HEAD', cwd=path)
+    row['dirty'] = len(dirty.stdout.splitlines()) if dirty.returncode == 0 else None
+    row['ahead'] = int(ahead.stdout) if ahead.returncode == 0 and ahead.stdout.strip().isdigit() else None
+    return row
+
+
+def answer_pi_trust(ctx, member, session=None):
+    session = session or ctx.session
+    block = None
+    listing = subprocess.run(['rex', 'block', 'ls', '-s', session], capture_output=True, text=True).stdout
+    for line in listing.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) > 3 and cols[3] == member['seat']:
+            block = cols[1]
+    if block is None:
+        return 'not-asked'
+
+    def capture():
+        return subprocess.run(['rex', '-s', session, 'capture', '-b', block, '--trim', '--format=vt'],
+                              capture_output=True, text=True).stdout
+
+    def send(keys):
+        subprocess.run(['rex', '-s', session, 'send-key', '-b', block, *keys], capture_output=True, text=True)
+
+    return ft.settle_pi_trust(capture, send, str(ctx.wt / member['seat']))
+
+
+def bean_title(ctx, bean):
+    """The bean's title, for a readable session name; None when the beans CLI cannot answer."""
+    command = os.environ.get('REX_TEAM_BEANS') or 'beans'
+    try:
+        result = subprocess.run([command, 'show', '--json', bean], capture_output=True, text=True, timeout=30, cwd=str(ctx.root))
+        title = json.loads(result.stdout).get('title')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return title if isinstance(title, str) and title.strip() else None
+
+
+def cmd_spawn(ctx, argv):
+    coder = None
+    if '--coder' in argv:
+        i = argv.index('--coder')
+        coder = argv[i + 1] if i + 1 < len(argv) else None
+        argv = argv[:i] + argv[i + 2:]
+    if len(argv) != 1:
+        raise ft.TeamError('usage: rex-team spawn <bean> [--coder ROLE]')
+    title = bean_title(ctx, argv[0])
+    if title is None:
+        print(f'{argv[0]}: could not read the bean title; the team goes in the {ctx.session} session', file=sys.stderr)
+    taken_sessions = [ctx.session] + [r.get('session') for r in (ft.read_record(ctx.state, b) for b in ft.team_beans(ctx.state)) if r.get('session')]
+    plan = ft.plan_spawn(argv[0], coder, ctx.env, ft.live_beans(ctx.state), taken=ft.team_beans(ctx.state), title=title,
+                         sessions=taken_sessions, pi_counts=ft.pi_counts(ctx.state))
+    ft.write_record(ctx.state, plan)  # first, so a spawn that dies half-way can still be dissolved
+    session = plan.get('session')
+    ctx.run_fleet(plan['roster'], plan['pins'], 'up', session=session)
+    for member in plan['members']:
+        if member['kind'] == 'pi':
+            outcome = answer_pi_trust(ctx, member, session)
+            if outcome == 'unrecognised':
+                print(f"{plan['bean']}: {member['seat']} shows a trust dialog I will not answer; answer it by hand", file=sys.stderr)
+    print(f"{plan['bean']}: spawned " + ' '.join(m['seat'] for m in plan['members'])
+          + (f" in the Rex session '{session}'" if session else ''))
+    return 0
+
+
+def archive_team_dir(bean):
+    """The team's working directory holds its requirements and reviews: evidence, kept under fleet-reports, not a live team."""
+    source = team_home() / bean
+    if source.is_dir():
+        target = reports_home() / f"{bean}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+
+
+def clear_reviewers(ctx, bean, record):
+    """Restart each standing reviewer on a fresh session unless it is mid-task. Returns (cleared set, seats not cleared)."""
+    cleared = set(record.get('cleared', []))
+    reviewer_roster = ' '.join(t for t in ctx.env.get('FLEET_ROSTER', '').split())
+    rstates = seat_states(ctx, reviewer_roster)
+    todo = {s: rstates.get(s, 'unknown') for s in ctx.standing if s not in cleared}
+    clear, busy = ft.split_reviewers(todo)
+    for seat in clear:
+        pins = ctx.env.get('FLEET_REVIEWER_MODELS', '')
+        result = ctx.run_fleet(reviewer_roster, pins, 'restart', '--fresh', seat, check=False)
+        if result.returncode != 0:
+            print(f"{bean}: could not clear {seat}: {(result.stderr or result.stdout).strip()[-200:]}", file=sys.stderr)
+            busy.append(seat)
+        else:
+            cleared.add(seat)
+    return cleared, busy
+
+
+def cmd_park(ctx, argv):
+    if len(argv) != 1:
+        raise ft.TeamError('usage: rex-team park <bean>')
+    bean = argv[0]
+    record = ft.read_record(ctx.state, bean)
+    if record.get('parked'):
+        print(f'{bean}: already parked')
+        return 0
+    if not (team_home() / bean / 'ready.md').is_file():
+        raise ft.TeamError(f'{bean} has no ready.md; only a team that reached READY is parked (dissolve it instead)')
+    session = record.get('session')
+    for m in record['members']:
+        ctx.run_fleet(record['roster'], '', 'down', m['seat'], check=False, session=session)
+    if session:  # nothing runs in a parked team, so its session (and watch tab) goes too; the work stays on disk
+        ctx.run_fleet(record['roster'], '', 'down', '--all', check=False, session=session)
+    cleared, busy = clear_reviewers(ctx, bean, record)
+    record['parked'] = True
+    record['cleared'] = sorted(cleared)
+    ft.write_record(ctx.state, record)
+    if busy:
+        print(f"{bean}: parked; reviewers not yet cleared: {' '.join(busy)}", file=sys.stderr)
+        return 3
+    print(f'{bean}: parked (seats stopped; worktrees, branches and evidence kept; reviewers cleared)')
+    return 0
+
+
+def cmd_dissolve(ctx, argv):
+    abandon = '--abandon' in argv
+    argv = [a for a in argv if a != '--abandon']
+    if len(argv) != 1:
+        raise ft.TeamError('usage: rex-team dissolve <bean> [--abandon]')
+    bean = argv[0]
+    record = ft.read_record(ctx.state, bean)
+    members = record['members']
+    session = record.get('session')
+    states = seat_states(ctx, record['roster'], session)
+    status = [measure(ctx, m, states.get(m['seat'], 'missing')) for m in members]
+    blockers = ft.dissolve_blockers(status, abandon)
+    if blockers:
+        print(f'{bean}: not dissolved, nothing removed:', file=sys.stderr)
+        for line in blockers:
+            print(f'  - {line}', file=sys.stderr)
+        print('  fix these, or pass --abandon to drop uncommitted and unlanded work', file=sys.stderr)
+        return 1
+    if abandon:
+        for row in status:
+            if row['dirty'] or row['ahead']:
+                print(f"{bean}: abandoning {row['seat']}: {row['dirty']} uncommitted file(s), {row['ahead']} unlanded commit(s)")
+    for m in members:
+        seat, path = m['seat'], ctx.wt / m['seat']
+        ctx.run_fleet(record['roster'], '', 'down', seat, check=False, session=session)
+        if path.is_dir():
+            removed = ctx.git('worktree', 'remove', '--force', str(path))
+            if removed.returncode != 0:
+                raise ft.TeamError(f'could not remove worktree {path}: {removed.stderr.strip()}')
+        ctx.git('worktree', 'prune')
+        listed = ctx.git('for-each-ref', '--format=%(refname:short)', f'refs/heads/fleet/rex-{seat}',
+                         f'refs/heads/fleet/rex-{seat}-*')
+        for branch in listed.stdout.split():
+            ctx.git('branch', '-D', branch)
+        for f in ft.state_files(ctx.state, seat):
+            if f.exists():
+                f.unlink()
+    left = ft.leftovers(bean, ctx.state, ctx.wt, [l[9:] for l in ctx.git('worktree', 'list', '--porcelain').stdout.splitlines()
+                                                  if l.startswith('worktree ')])
+    if left:
+        print(f'{bean}: members removed but these remain:', file=sys.stderr)
+        for item in left:
+            print(f'  - {item}', file=sys.stderr)
+        return 4
+    if session:  # the team's own Rex session goes with it, its watch tab included
+        ctx.run_fleet(record['roster'], '', 'down', '--all', check=False, session=session)
+    cleared, busy = clear_reviewers(ctx, bean, record)
+    if busy:
+        record['cleared'] = sorted(cleared)
+        ft.write_record(ctx.state, record)
+        print(f"{bean}: team gone; not yet cleared: {' '.join(busy)}. Record kept; rerun dissolve.", file=sys.stderr)
+        return 3
+    archive_team_dir(bean)
+    ft.remove_record(ctx.state, bean)
+    print(f'{bean}: dissolved, nothing left; reviewers cleared')
+    return 0
+
+
+def cmd_send(ctx, argv):
+    if len(argv) != 3:
+        raise ft.TeamError('usage: rex-team send <bean> <role> <prompt-file>')
+    bean, role, path = argv
+    record = ft.read_record(ctx.state, bean)
+    member = next((m for m in record['members'] if m['role'] == role), None)
+    if member is None:
+        raise ft.TeamError(f"{bean} has no member {role!r}; members: {' '.join(m['role'] for m in record['members'])}")
+    if not Path(path).is_file():
+        raise ft.TeamError(f'prompt file {path} does not exist')
+    # The prompt is the file's path, so a long bean body never fills the composer.
+    result = ctx.run_fleet(record['roster'], '', 'send', member['seat'], f'Read and follow the instructions in {Path(path).resolve()}',
+                           check=False, session=record.get('session'))
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return result.returncode
+
+
+def team_home():
+    return Path(os.environ.get('REX_TEAM_HOME') or Path.home() / '.rex-fleet/teams')
+
+
+def reports_home():
+    return Path(os.environ.get('REX_TEAM_REPORTS') or Path.home() / '.local/share/fleet-reports/teams')
+
+
+BLOCKING_STATES = {'out-of-credits': 'out-of-credits', 'blocked': 'blocked', 'exited': 'exited', 'error': 'error', 'missing': 'missing'}
+
+
+class RealTeam:
+    """What the pipeline talks to: prompt files in the team's directory, delivery by path, waits on files."""
+
+    def __init__(self, ctx, bean, self_role=None):
+        self.ctx, self.bean, self.self_role = ctx, bean, self_role
+        self.record = ft.read_record(ctx.state, bean)
+        self.session = self.record.get('session') or ctx.session
+        self.own_session = self.record.get('session')
+        self.dir = team_home() / bean
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.refused = {}
+
+    def _member(self, role):
+        member = next((m for m in self.record['members'] if m['role'] == role), None)
+        if member is None:
+            raise ft.TeamError(f'{self.bean} has no member {role!r}')
+        return member
+
+    def is_self(self, role):
+        return bool(self.self_role) and role == self.self_role
+
+    def write_prompt(self, role, template, **variables):
+        round_no = variables.get('round', 1)
+        variables = dict(variables, dir=str(self.dir))
+        if isinstance(variables.get('review_files'), (list, tuple)):
+            variables['review_files'] = ' '.join(str(self.dir / name) for name in variables['review_files'])
+        variables.setdefault('review_file', '')
+        variables.setdefault('done_file', '')
+        prompt = self.dir / f'prompt-{role}-{template}-r{round_no}.md'
+        prompt.write_text(ft.render_prompt(template, **variables))
+        return str(prompt)
+
+    def send(self, role, template, **variables):
+        prompt = self.write_prompt(role, template, **variables)
+        member = self._member(role)
+        result = self.ctx.run_fleet(self.record['roster'], '', 'send', member['seat'],
+                                    f'Read and follow the instructions in {prompt}', check=False, session=self.own_session)
+        if result.returncode == 77:  # SENT_UNCONFIRMED: no submit hook (agy, Kilo, pi); the seat took it and went busy
+            self.refused.pop(role, None)
+            self.log(f'{role}: sent, unconfirmed (no submit hook)')
+        elif result.returncode != 0:
+            self.refused[role] = (result.stderr or result.stdout).strip().splitlines()[-1:] or ['refused']
+            self.log(f'{role}: delivery refused ({self.refused[role][0]})')
+        else:
+            self.refused.pop(role, None)
+
+    def _blocked(self, role):
+        if role in self.refused:
+            return 'delivery-refused'
+        member = self._member(role)
+        state = seat_states(self.ctx, self.record['roster'], self.own_session).get(member['seat'], 'missing')
+        if BLOCKING_STATES.get(state):
+            return BLOCKING_STATES[state]
+        screen = subprocess.run(['rex', '-s', self.session, 'capture', '-b', self._block(member['seat'])],
+                                capture_output=True, text=True).stdout if self._block(member['seat']) else ''
+        return 'out-of-credits' if ff.quota_exhausted(screen) else None
+
+    def _block(self, seat):
+        listing = subprocess.run(['rex', 'block', 'ls', '-s', self.session], capture_output=True, text=True).stdout
+        for line in listing.splitlines()[1:]:
+            cols = line.split()
+            if len(cols) > 3 and cols[3] == seat:
+                return cols[1]
+        return ''
+
+    def wait(self, filename, role, timeout):
+        if role in self.refused:
+            return 'blocked:delivery-refused'
+        last = {'at': 0.0, 'why': None}
+
+        def blocked():
+            if time.monotonic() - last['at'] >= 30:  # one status read per half minute, not per poll
+                last['at'], last['why'] = time.monotonic(), self._blocked(role)
+            return last['why']
+
+        return ff.wait_for(self.dir / filename, timeout, blocked=blocked)
+
+    def read(self, filename):
+        path = self.dir / filename
+        return path.read_text() if path.is_file() else None
+
+    def exists(self, filename):
+        return (self.dir / filename).exists()
+
+    def log(self, event):
+        with (self.dir / 'events.log').open('a') as handle:
+            handle.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + ' ' + event + '\n')
+
+
+def cmd_run(ctx, argv):
+    self_role = None
+    if '--self' in argv:
+        i = argv.index('--self')
+        self_role = argv[i + 1] if i + 1 < len(argv) else None
+        argv = argv[:i] + argv[i + 2:]
+    if len(argv) != 1:
+        raise ft.TeamError('usage: rex-team run <bean> [--self ROLE]')
+    team = RealTeam(ctx, argv[0], self_role)
+    result = fp.run_spec(team, argv[0], timeout=int(os.environ.get('REX_TEAM_STAGE_TIMEOUT', '2400')))
+    team.log(f"spec stage: {result['outcome']} after {result['rounds']} round(s)" + (f": {result['reason']}" if result.get('reason') else ''))
+    print(json.dumps(result))
+    return {'advance': 0, 'self_task': 4}.get(result['outcome'], 3)
+
+
+GOAL_ROLE = 'spec-sonnet'  # the one team seat that holds the /goal: a claude seat (claude and codex are the harnesses with /goal)
+
+
+def cmd_goal(ctx, argv):
+    if len(argv) != 1:
+        raise ft.TeamError('usage: rex-team goal <bean>')
+    bean = argv[0]
+    record = ft.read_record(ctx.state, bean)
+    member = next((m for m in record['members'] if m['role'] == GOAL_ROLE), None)
+    if member is None:
+        raise ft.TeamError(f'{bean} has no {GOAL_ROLE} member to hold the goal')
+    team_dir = team_home() / bean
+    team_dir.mkdir(parents=True, exist_ok=True)
+    goal_file = team_dir / '00-goal.md'
+    goal_file.write_text(ft.render_prompt('00-goal', bean=bean, dir=str(team_dir), tools=str(HERE.parent)))
+    # One short line: the condition lives in the file, so the composer never takes a long body.
+    line = (f'/goal Bean {bean} is READY, or is handed to the founder in {team_dir}/needs-you.md, '
+            f'exactly as defined in {goal_file}. Read that file first.')
+    result = ctx.run_fleet(record['roster'], '', 'send', member['seat'], line, check=False, session=record.get('session'))
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return 0 if result.returncode in (0, 77) else result.returncode
+
+
+def cmd_start(ctx, argv):
+    bean = next((a for a in argv if not a.startswith('--') and not a.startswith('coder-')), None)
+    rc = cmd_spawn(ctx, argv)
+    return rc if rc else cmd_goal(ctx, [bean])
+
+
+def cmd_review(ctx, argv):
+    if len(argv) != 2:
+        raise ft.TeamError('usage: rex-team review <standing-reviewer> <prompt-file>')
+    seat, path = argv
+    if seat not in ctx.standing:
+        raise ft.TeamError(f"{seat!r} is not a standing reviewer ({' '.join(ctx.standing)})")
+    if not Path(path).is_file():
+        raise ft.TeamError(f'prompt file {path} does not exist')
+    roster = ' '.join(ctx.env.get('FLEET_ROSTER', '').split())
+    result = ctx.run_fleet(roster, ctx.env.get('FLEET_REVIEWER_MODELS', ''), 'send', seat,
+                           f'Read and follow the instructions in {Path(path).resolve()}', check=False)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return 0 if result.returncode in (0, 77) else result.returncode
+
+
+def cmd_list(ctx, argv):
+    beans = ft.team_beans(ctx.state)
+    if not beans:
+        print('no teams')
+    for bean in beans:
+        record = ft.read_record(ctx.state, bean)
+        states = seat_states(ctx, record['roster'], record.get('session'))
+        status = [measure(ctx, m, states.get(m['seat'], 'missing')) for m in record['members']]
+        blockers = ft.dissolve_blockers(status, False)
+        if record.get('parked'):
+            print(f'{bean}: parked (READY, waiting to land)')
+        else:
+            print(f"{bean}: " + ' '.join(f"{m['role']}={states.get(m['seat'], 'missing')}" for m in record['members']))
+        for line in blockers:
+            print(f'  blocks dissolve: {line}')
+    return 0
+
+
+COMMANDS = {'spawn': cmd_spawn, 'dissolve': cmd_dissolve, 'send': cmd_send, 'run': cmd_run, 'park': cmd_park, 'review': cmd_review, 'goal': cmd_goal, 'start': cmd_start, 'list': cmd_list}
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help') or argv[0] not in COMMANDS:
+        print(__doc__.strip())
+        return 0 if not argv or argv[0] in ('-h', '--help', 'help') else 2
+    try:
+        return COMMANDS[argv[0]](Ctx(), argv[1:])
+    except ft.TeamError as err:
+        print(f'rex-team: {err}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- app4-eepa: rebuild the factory board (a static page) every minute on the factory host.
+     Install: sed "s|__HOME__|$HOME|g; s|__REPO__|<repo path>|g" config/dev.finsi.factory-board.plist > ~/Library/LaunchAgents/dev.finsi.factory-board.plist
+              launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.finsi.factory-board.plist
+     Read-only: it reads beans, rex-fleet status and git, and writes one HTML file under ~/.local/share/fleet-reports. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.finsi.factory-board</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>-B</string>
+    <string>__REPO__/tools/herdr-fleet/lib/factory_board.py</string>
+    <string>--site</string><string>__HOME__/.local/share/fleet-board</string>
+    <string>--repo</string><string>__REPO__</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:__HOME__/.local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>__HOME__/.local/share/fleet-reports/factory-board.err</string>
+  <key>StandardOutPath</key><string>__HOME__/.local/share/fleet-reports/factory-board.out</string>
+</dict>
+</plist>

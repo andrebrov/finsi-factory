@@ -1,0 +1,148 @@
+"""app4-eepa: the factory's board.json, in the shape the App4 Landing Board page reads.
+
+The page (web/landing-board.html) is the founder's own board design. It reads one JSON document; this module builds that
+document from beans, team records and the files each team leaves in its directory, so the factory shows up on the same page.
+"""
+import json
+import re
+import time
+from pathlib import Path
+
+from factory_board import team_stage
+
+PRIORITY_RANK = {'critical': 0, 'high': 1, 'normal': 2, 'medium': 2, 'low': 3, 'deferred': 4}
+LIMITS = {'building': 19, 'review': 9, 'ready': 8, 'held': 2, 'landed': 8}
+VERDICT = re.compile(r'^\s*VERDICT:\s*(APPROVE|CHANGES|BLOCK)', re.M | re.I)
+STRONG = ('opus', 'sol')
+REVIEW_FILE = re.compile(r'^review-code-(?P<who>[a-z]+)(?:-r(?P<round>\d+))?\.md$')
+
+
+def stage_of(directory):
+    return team_stage(directory)
+
+
+def _card(bean, record, extra=None):
+    members = record.get('members') or []
+    coder = next((m for m in members if '-coder-' in m), members[0] if members else '')
+    card = {'id': bean['id'] if bean else record['bean'], 'title': (bean or {}).get('title', ''),
+            'priority': (bean or {}).get('priority') or 'normal', 'fleet': 'rex', 'seat': coder,
+            'created_at': (bean or {}).get('created_at', '')}
+    card.update(extra or {})
+    return card
+
+
+def reviews(directory):
+    """The newest verdict of each reviewer in a team directory, plus when the newest file was written."""
+    latest, newest = {}, 0
+    for path in Path(directory).glob('review-code-*.md'):
+        found = REVIEW_FILE.match(path.name)
+        if not found:
+            continue
+        match = VERDICT.search(path.read_text(errors='replace'))
+        if not match:
+            continue
+        rank = int(found.group('round') or 1)
+        who = found.group('who')
+        if who not in latest or rank >= latest[who][0]:
+            latest[who] = (rank, match.group(1).upper())
+        newest = max(newest, int(path.stat().st_mtime))
+    return {who: verdict for who, (_, verdict) in latest.items()}, newest
+
+
+def verdict_of(by_reviewer):
+    """Two strong approvals approve; any strong CHANGES or BLOCK sends it back; Carbon alone never approves."""
+    strong = [by_reviewer[w] for w in STRONG if w in by_reviewer]
+    if any(v in ('CHANGES', 'BLOCK') for v in strong):
+        return 'CHANGES'
+    if len(strong) == len(STRONG) and all(v == 'APPROVE' for v in strong):
+        return 'APPROVE'
+    return ''
+
+
+def _source(status, now, error=None, limit=60):
+    return {'status': status, 'sampled_at': now, 'age_seconds': 0.0, 'duration_seconds': 0.0, 'limit_seconds': limit,
+            'error': error}
+
+
+def _reason(directory):
+    path = Path(directory) / 'needs-you.md'
+    try:
+        for line in path.read_text(errors='replace').splitlines():
+            if line.strip():
+                return line.lstrip('# ').strip()
+    except OSError:
+        pass
+    return 'needs you'
+
+
+def build_board(beans, records, dirs, stages, seats, main, now=None, prod='', took=0.0, landed=None):
+    now = time.time() if now is None else now
+    teams = set(records)
+    landed = landed or {}  # every bean whose commit reached main in the window, whichever fleet landed it
+    board = {'backlog': [], 'draft': [], 'building': [], 'review': [], 'ready': [], 'held': [], 'landed': []}
+    by_id = {b['id']: b for b in (beans or [])}
+    for bean_id, record in sorted(records.items()):
+        bean = by_id.get(bean_id)
+        stage = stages.get(bean_id, 'starting')
+        if bean_id in landed:
+            continue  # its commit is on main: the landed lane owns it, whatever the team record still says
+        if stage in ('starting', 'spec', 'coding'):
+            board['building'].append(_card(bean, record))
+        elif stage == 'review':
+            by_reviewer, at = reviews(dirs[bean_id])
+            board['review'].append(_card(bean, record, {
+                'reviewer': ', '.join(sorted(by_reviewer)) or 'opus, sol', 'verdict': verdict_of(by_reviewer),
+                'at': at or int(now), 'state': 'current', 'tip': '', 'reviewed': '', 'check_age_seconds': 0.0}))
+        elif stage == 'ready':
+            board['ready'].append(_card(bean, record, {'tip': '', 'gating': False, 'priority_mark': False}))
+        elif stage == 'needs you':
+            board['held'].append(_card(bean, record, {'branch_name': '', 'tip': '', 'priority_mark': False,
+                                                      'gating': False, 'why': _reason(dirs[bean_id])}))
+    for bean_id, info in sorted(landed.items(), key=lambda kv: -(kv[1].get('at') or 0)):
+        bean = by_id.get(bean_id)
+        board['landed'].append(_card(bean, records.get(bean_id) or {'bean': bean_id},
+                                     {'sha': info.get('sha', ''), 'at': info.get('at') or int(now), 'deployed': False,
+                                      'release': False}))
+    open_beans = [b for b in (beans or []) if b['id'] not in teams and b.get('type') != 'epic']
+    key = lambda b: (PRIORITY_RANK.get(b.get('priority') or 'normal', 2), b.get('created_at') or '')  # noqa: E731
+    for bean in sorted(open_beans, key=key):
+        target = 'backlog' if bean.get('status') == 'todo' else 'draft' if bean.get('status') == 'draft' else None
+        if target:
+            board[target].append({'id': bean['id'], 'title': bean.get('title', ''), 'priority': bean.get('priority') or 'normal',
+                                  'fleet': 'rex', 'created_at': bean.get('created_at', '')})
+    board['seats'] = [{'name': s['name'], 'harness': s.get('kind', ''), 'status': s.get('state', ''),
+                       'bean': s.get('bean', ''), 'branch': ''} for s in (seats or [])]
+    sources = {'beans': _source('fresh' if beans is not None else 'unavailable', now,
+                                None if beans is not None else 'beans did not answer'),
+               'seats': _source('fresh' if seats is not None else 'unavailable', now,
+                                None if seats is not None else 'seats did not answer')}
+    stale = any(s['status'] != 'fresh' for s in sources.values())
+    board.update({'generated': now, 'box_ok': True, 'main': main, 'prod': prod, 'prev_prod': '', 'main_ahead': 0,
+                  'lander': {'state': 'not connected', 'run': '', 'run_beans': []},
+                  'counts': {'landed_log': 0, 'diag_log': 0}, 'limits': dict(LIMITS), 'sources': sources, 'took': took,
+                  'error': None, 'age_seconds': 0.0, 'stale': stale, 'live': not stale, 'collecting': False,
+                  'attempt_started_at': now, 'attempt_finished_at': now, 'refresh_interval_seconds': 60})
+    return board
+
+
+PAGE = Path(__file__).resolve().parent.parent / 'web' / 'landing-board.html'
+
+
+def write_site(snap, site, team_home, main='', now=None, landed=None):
+    """Write index.html plus board.json, usage.json and asks.json: everything the page fetches, as static files."""
+    now = time.time() if now is None else now
+    records = {bean_id: dict(record, bean=bean_id) for bean_id, record in (snap.get('teams') or {}).items()}
+    stages = {bean_id: record.get('stage') or 'starting' for bean_id, record in records.items()}
+    dirs = {bean_id: Path(team_home) / bean_id for bean_id in records}
+    board = build_board(snap.get('beans'), records, dirs, stages, snap.get('seats'), main, now=now, landed=landed)
+    usage = {'generated': now, 'window_days': 7, 'tasks': [], 'codex_limit': None, 'load': {}, 'limits': [], 'titles': {},
+             'error': None, 'titles_sampled_at': now, 'age_seconds': 0.0, 'stale': False, 'live': True}
+    asks = {'updated': time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now)), 'asks': [], 'needsFounder': [], 'order': []}
+    site = Path(site)
+    site.mkdir(parents=True, exist_ok=True)
+    for name, text in (('index.html', PAGE.read_text()), ('board.json', json.dumps(board)),
+                       ('usage.json', json.dumps(usage)), ('asks.json', json.dumps(asks))):
+        temporary = site / (name + '.tmp')
+        temporary.write_text(text)
+        temporary.replace(site / name)
+    return board
