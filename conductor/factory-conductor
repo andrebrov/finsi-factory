@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""factory-conductor tick | status
+
+One deterministic pass over the three loops in lib/factory_conductor.py: keep the fleet full, land reviewed beans,
+release main. Run by launchd every two minutes (config/dev.finsi.factory-conductor.plist). It takes a lock, gathers the
+facts, asks the pure decision functions, performs at most one action per loop, and logs every action and every failure
+to ~/.rex-fleet/conductor.log. State lives in ~/.rex-fleet/conductor-state.json. Nothing here edits a seat's work.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'lib'))
+import factory_conductor as fc  # noqa: E402
+
+HOME = Path.home()
+REPO = HERE.parent.parent.parent if (HERE.parent.parent.parent / '.git').exists() else Path('/Users/mactower/finsi-os')
+STATE_DIR = HOME / '.local/state/rex-fleet/teams'
+WORKTREES = HOME / '.rex-fleet/worktrees/finsi-os'
+TEAMS = HOME / '.rex-fleet/teams'
+REPORTS = HOME / '.local/share/fleet-reports'
+QUEUE = HOME / '.rex-fleet/keepfull-queue.txt'
+STATE = HOME / '.rex-fleet/conductor-state.json'
+LOG = HOME / '.rex-fleet/conductor.log'
+LOCK = HOME / '.rex-fleet/conductor.lock'
+KEY = HOME / '.ssh/factory_lander_ed25519'
+BOX = os.environ.get('FLEET_BOX', 'lander@91.99.42.179')
+MACBOOK = 'andreis-macbook-pro-2-rex.tailb9f30f.ts.net'
+PATHS = '/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
+ENV = dict(os.environ, PATH=PATHS + ':' + os.environ.get('PATH', ''))
+
+
+def log(message):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, 'a') as handle:
+        handle.write(f'{time.strftime("%FT%TZ", time.gmtime())} {message}\n')
+
+
+def run(argv, timeout=120, check=True, cwd=None):
+    """Run a command; a non-zero status is an error unless check=False. Output is returned, never discarded."""
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV, cwd=cwd or str(REPO))
+    if check and done.returncode != 0:
+        raise RuntimeError(f'{" ".join(argv[:3])} exited {done.returncode}: {done.stderr.strip()[:300]}')
+    return done
+
+
+def ssh(command, timeout=60):
+    return run(['ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', BOX, command],
+               timeout=timeout)
+
+
+def records():
+    out = []
+    for path in sorted(glob.glob(str(STATE_DIR / '*.json'))):
+        try:
+            data = json.load(open(path))
+            data['bean'] = data.get('bean') or Path(path).stem
+            out.append(data)
+        except (OSError, ValueError) as err:
+            log(f'warning: unreadable team record {path}: {err}')
+    return out
+
+
+def background(argv, name):
+    """Start a long command detached; its output goes to its own log file."""
+    logfile = HOME / f'.rex-fleet/{name}.log'
+    with open(logfile, 'a') as handle:
+        subprocess.Popen(argv, stdout=handle, stderr=handle, env=ENV, cwd=str(REPO), start_new_session=True)
+    log(f'started in background: {" ".join(argv)} (log {logfile})')
+
+
+def running(pattern):
+    return run(['pgrep', '-f', pattern], check=False).returncode == 0
+
+
+# --- keepfull ---------------------------------------------------------------------------------------------------
+
+def beans_json(filter_status):
+    out = run(['beans', 'query', '--json', '{ beans(filter: { status: ["%s"] }) { id title priority tags body } }' % filter_status], timeout=90)
+    return json.loads(out.stdout)['beans']
+
+
+def main_log():
+    return run(['git', 'log', 'origin/main', '--format=%H %ct %s', '-3000']).stdout.splitlines()
+
+
+def landed_ids(lines):
+    ids = set()
+    for line in lines:
+        subject = line.split(' ', 2)[2] if line.count(' ') >= 2 else ''
+        if subject.startswith('chore(batch)'):
+            continue
+        ids.update(fc.BEAN_RE.findall(subject))
+    return ids
+
+
+def refill_queue(lines):
+    todo = beans_json('todo')
+    done = {b['id'] for b in beans_json('completed')}
+    landed = landed_ids(lines)
+    taken = {r['bean'] for r in records()}
+
+    def blocked(bean):
+        found = re.search(r'Status: BLOCKED by ([^\n]*)', bean.get('body') or '')
+        if not found:
+            return False
+        return any(b not in done and b not in landed for b in fc.BEAN_RE.findall(found.group(1)))
+    return fc.refill_candidates(todo, taken, landed | done, blocked)
+
+
+def keepfull(lines):
+    if running('rex-team start app4-'):
+        return 'a team start is running'
+    live = fc.live_team_count(records())
+    queue = [l.strip() for l in QUEUE.read_text().splitlines() if l.strip()] if QUEUE.exists() else []
+    teams = {r['bean'] for r in records()}
+    if not queue and live < fc.MAX_TEAMS:
+        queue = refill_queue(lines)[:10]
+        log(f'refilled the queue with {len(queue)} bean(s)')
+    bean = fc.next_to_start(live, queue, lambda b: b in teams)
+    QUEUE.write_text('\n'.join(b for b in queue if b != bean) + '\n')
+    if bean is None:
+        return f'full or empty (live {live})'
+    background([str(HERE / 'rex-team'), 'start', bean, '--coder', 'coder-kilo-free'], 'conductor-start')
+    return f'starting {bean} (live {live})'
+
+
+# --- land -------------------------------------------------------------------------------------------------------
+
+def lander_busy():
+    """True while a registration (fleet-land.sh) runs on the lander: they must not overlap (shared scratch directory)."""
+    out = ssh('ps -eo cmd').stdout
+    return sum(1 for line in out.splitlines() if 'scripts/fleet-land.sh' in line and 'ps -eo' not in line and 'grep' not in line) > 0
+
+
+def lander_has(bean):
+    out = ssh('export PATH=$HOME/.local/bin:$PATH; fleet-batch-land status 2>&1', timeout=90).stdout
+    return f'{bean}--' in out
+
+
+def needed_reviewers(bean):
+    reviewed = {w for w in ('opus', 'sol') if (TEAMS / bean / f'review-code-{w}-r1.md').exists()}
+    return ['opus', 'sol'] if reviewed >= {'opus', 'sol'} else ['opus']
+
+
+def land(lines, state):
+    registered = state.setdefault('registered', {})
+    for rec in records():
+        bean = rec['bean']
+        worktrees = glob.glob(str(WORKTREES / f'{bean}-coder-*'))
+        if not worktrees:
+            continue
+        tip = run(['git', '-C', worktrees[0], 'rev-parse', 'HEAD']).stdout.strip()
+        receipts = {}
+        for who in ('opus', 'sol'):
+            f = REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md'
+            receipts[who] = f.read_text() if f.exists() else None
+        since = registered.get(bean)
+        on_main = bool(since) and any(bean in l.split(' ', 2)[2] and int(l.split(' ', 2)[1]) > since and not l.split(' ', 2)[2].startswith('chore(batch)')
+                                      for l in lines if l.count(' ') >= 2)
+        in_flight = bean in registered
+        busy = lander_busy() if not on_main else False
+        action = fc.land_action(bean, tip, receipts, needed_reviewers(bean), on_main, in_flight, busy)
+        if action == 'dissolve':
+            background([str(HERE / 'rex-team'), 'dissolve', bean, '--abandon'], 'conductor-dissolve')
+            registered.pop(bean, None)
+            log(f'{bean} is on main: dissolving its team')
+            continue
+        if action == 'register' and lander_has(bean):
+            registered[bean] = fc.now()
+            log(f'{bean} is already registered on the lander: tracking it')
+            continue
+        if action == 'register':
+            done = run([str(HERE / 'factory-land'), bean], timeout=600, check=False)
+            if done.returncode == 0:
+                registered[bean] = fc.now()
+                log(f'{bean} registered at {tip[:10]}: {done.stdout.strip()[-120:]}')
+            else:
+                log(f'{bean} registration failed rc={done.returncode}: {done.stderr.strip()[:300]}')
+            return f'registered {bean}' if done.returncode == 0 else f'registration of {bean} failed'
+    return 'nothing to land'
+
+
+# --- release ----------------------------------------------------------------------------------------------------
+
+def prod_sha():
+    out = ssh('grep -h DEPLOYED_SHA= $(ls -t ~/release/box-release-*.status | head -12) | head -1').stdout
+    found = re.search(r'DEPLOYED_SHA=([0-9a-f]{40})', out)
+    if not found:
+        raise RuntimeError('no DEPLOYED_SHA in the lander release status')
+    return found.group(1)
+
+
+def applied_migrations():
+    env = HOME / '.config/rex-fleet/prod.env'
+    if not env.exists():
+        raise RuntimeError('prod.env is missing: cannot read applied migrations')
+    values = {}
+    for line in env.read_text().splitlines():
+        k, _, v = line.partition('=')
+        if k in ('PG_HOST', 'PG_PORT', 'PG_USER', 'PG_PASSWORD', 'PG_DATABASE'):
+            values[k] = v.strip().strip('"\'')
+    penv = dict(ENV, PGHOST=values['PG_HOST'], PGPORT=values['PG_PORT'], PGUSER=values['PG_USER'],
+                PGPASSWORD=values['PG_PASSWORD'], PGDATABASE=values['PG_DATABASE'], PGSSLMODE='require',
+                PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000')
+    done = subprocess.run(['psql', '-X', '-A', '-t', '-c', 'select version::int from public.schema_migrations'],
+                          capture_output=True, text=True, env=penv, timeout=60)
+    if done.returncode != 0:
+        raise RuntimeError(f'psql exited {done.returncode}: {done.stderr.strip()[:200]}')
+    return {int(v) for v in done.stdout.split()}
+
+
+def macbook(command):
+    """Run a read-only command on the lead's machine through Rex and return what it printed."""
+    start = run(['rex', '-S', MACBOOK, 'run', '--focus=false', '--', 'sh', '-c', f'{command}; sleep 20'], timeout=60).stdout
+    block = re.search(r'block:[0-9a-f-]+', start)
+    if not block:
+        raise RuntimeError('rex run on the lead machine returned no block')
+    time.sleep(6)
+    return run(['rex', '-S', MACBOOK, 'capture', '-b', block.group(0)], timeout=60).stdout
+
+
+def stop_mails(since):
+    out = macbook(f'cd /Users/andreirebrov/.herdr/lead-mail/to-foreman && for f in $(find . -name "*sulu*" -newermt @{since}); do cat $f; done')
+    return [out] if out.strip() else []
+
+
+def release(lines, state):
+    main = run(['git', 'rev-parse', 'origin/main']).stdout.strip()
+    prod = prod_sha()
+    undeployed = [l for l in run(['git', 'log', f'{prod}..origin/main', '--format=%h %s']).stdout.splitlines()
+                  if ' chore(batch)' not in l]
+    added = run(['git', 'diff', '--name-only', f'{prod}..origin/main', '--', 'backend/src/db/migrations']).stdout.split()
+    numbers = {int(re.match(r'.*/(\d+)_', f).group(1)) for f in added if re.match(r'.*/(\d+)_', f)}
+    pending = sorted(numbers - applied_migrations()) if numbers else []
+    plan = state.get('plan') or {}
+    mails = stop_mails(plan['at']) if plan and fc.now() - plan['at'] >= 60 else []
+    action = fc.release_action(fc.now(), prod, main, undeployed, pending, state, mails)
+    if action == 'plan':
+        run([str(HERE / 'fleet-box-release'), '--check'], timeout=300)
+        body = (f'# Foreman conductor -> Sulu: release plan\\n\\nTarget sha: {main}. Production: {prod[:10]}. '
+                f'{len(undeployed)} commit(s) to ship, no unapplied migrations. fleet-box-release --check passed. '
+                f'The conductor releases in 20 minutes unless you mail a line containing stop, hold or wait.\\n')
+        macbook(f'printf "{body}" > /Users/andreirebrov/.herdr/lead-mail/to-sulu/{time.strftime("%Y%m%dT%H%MZ", time.gmtime())}-conductor-release-plan.md')
+        state['plan'] = {'sha': main, 'at': fc.now()}
+        log(f'release planned for {main[:10]} ({len(undeployed)} commits)')
+    elif action == 'release':
+        background([str(HERE / 'fleet-box-release')], 'conductor-release')
+        state['last_release_at'] = fc.now()
+        state.pop('plan', None)
+        log(f'release started for {main[:10]}')
+    elif action.startswith('hold'):
+        log(action)
+    return action
+
+
+# --- tick -------------------------------------------------------------------------------------------------------
+
+def tick():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK, 'w')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 'another tick is running'
+    state = fc.load_state(STATE)
+    results = {}
+    try:
+        run(['git', 'fetch', '-q', 'origin', 'main'], timeout=90)
+        lines = main_log()
+    except Exception as err:
+        log(f'git fetch failed: {err}')
+        return 'fetch failed'
+    for name, step in (('keepfull', lambda: keepfull(lines)), ('land', lambda: land(lines, state)),
+                       ('release', lambda: release(lines, state))):
+        try:
+            results[name] = step()
+        except Exception as err:
+            log(f'{name} failed: {err}\n{traceback.format_exc()[-600:]}')
+            results[name] = f'failed: {err}'
+        fc.save_state(STATE, state)
+    return json.dumps(results)
+
+
+if __name__ == '__main__':
+    mode = sys.argv[1] if len(sys.argv) > 1 else 'tick'
+    if mode == 'tick':
+        print(tick())
+    elif mode == 'status':
+        print(json.dumps(fc.load_state(STATE), indent=1))
+        print(subprocess.run(['tail', '-8', str(LOG)], capture_output=True, text=True).stdout)
+    else:
+        sys.exit('usage: factory-conductor tick|status')

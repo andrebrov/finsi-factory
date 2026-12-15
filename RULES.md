@@ -58,3 +58,10 @@ The factory is a set of AI coding seats run by one **foreman** session (Claude) 
 
 ## 9. The board
 `board/` renders the factory board (lanes: backlog, draft, building, in review, ready to land, held, landed). It reads bean files, team records and each team's files, and lists a bean as landed when a non-batch commit on `origin/main` names it. It is a view; it never changes state. Its `main` and lander fields must come from the real lander before the board is trusted for landing status.
+
+## 10. The conductor (deterministic automation)
+`conductor/` holds the three loops that run without the foreman (launchd, every two minutes; decisions are pure functions with tests):
+- **Keep the fleet full.** Fewer than `FLEET_MAX_TEAMS` live teams means the next queued bean starts on the free Kilo router. The queue refills itself from unblocked BigQuery todo beans (high priority first; never a founder-owned or blocked bean).
+- **Land.** A bean is registered READY only when every receipt at its exact tip says APPROVE (Opus and Sol when both reviewed, otherwise Opus) and none says CHANGES. One registration at a time on the lander. The team is dissolved once the bean is on main.
+- **Release.** Plan (preflight check plus a note to the lead), wait 20 minutes, release unless a lead mail says stop, hold or wait. Hold while any migration added since production is unapplied there. At most one release per two hours.
+Still human or reviewer work: review rounds and fixes, receipts (written by the reviewers), applying migrations, pin-weakened approvals.

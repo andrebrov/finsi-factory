@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.finsi.factory-conductor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>/Users/mactower/finsi-os/tools/herdr-fleet/bin/factory-conductor</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key><integer>120</integer>
+  <key>RunAtLoad</key><true/>
+  <key>WorkingDirectory</key><string>/Users/mactower/finsi-os</string>
+  <key>StandardOutPath</key><string>/Users/mactower/.rex-fleet/conductor.launchd.out</string>
+  <key>StandardErrorPath</key><string>/Users/mactower/.rex-fleet/conductor.launchd.err</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+</dict>
+</plist>

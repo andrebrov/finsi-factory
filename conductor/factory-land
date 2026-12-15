@@ -1,0 +1,58 @@
+#!/bin/bash
+# factory-land <bean>: register one reviewed factory bean READY on the lander, from the Studio.
+# The recipe that took a day to learn (2026-12-15), as code. Refuses unless every receipt at the exact tip says APPROVE.
+#   1. push fleet/rex-codex-coder-<bean> at the coder worktree's HEAD
+#   2. file the author report (Tip: header) and copy it and the receipts to the lander's reports directory
+#   3. a worktree under ~/foreman-ready/<bean> on the lander with an untracked marker (so the parity helper replays in a
+#      detached copy), node_modules links, the pinned node 22.23.4, FLEET_BUN_BIN, FLEET_ID=rex
+#   4. fleet-land.sh under the docker group, detached; log in /tmp/ready-<bean>.log on the lander
+# Never removes /tmp/fleet-ready-bun-parity-* (a parallel registration needs its scratch tree).
+# Exit codes: 0 started, 2 no coder worktree, 3 receipt missing or not APPROVE at the exact tip, 4 lander worktree
+# not at the tip; any other failure of git, scp or ssh stops the script with that tool's own status.
+set -euo pipefail
+
+bean="${1:?usage: factory-land app4-xxxx}"
+short="${bean#app4-}"
+key="${FACTORY_LANDER_KEY:-$HOME/.ssh/factory_lander_ed25519}"
+box="${FLEET_BOX:-lander@91.99.42.179}"
+reports="${FACTORY_REPORTS:-$HOME/.local/share/fleet-reports}"
+worktrees="${FACTORY_WORKTREES:-$HOME/.rex-fleet/worktrees/finsi-os}"
+scratch=$(mktemp -d)
+cleanup() { rm -rf "$scratch"; return 0; }
+trap cleanup EXIT
+
+wt=""
+shopt -s nullglob
+for candidate in "$worktrees/$bean"-coder-*; do wt="$candidate"; break; done
+shopt -u nullglob
+[ -n "$wt" ] || { echo "factory-land: no coder worktree for $bean under $worktrees; start the team first" >&2; exit 2; }
+tip=$(git -C "$wt" rev-parse HEAD)
+branch="fleet/rex-codex-coder-$short"
+
+receipts=()
+for who in opus sol; do
+  f="$reports/factory-$who-reviewer-review-$bean-by-codex-coder.md"
+  [ -f "$f" ] || continue
+  last=$(tail -2 "$f" | tr '\n' ' ')
+  last="${last% }"
+  if [ "$last" != "REVIEWED: $tip VERDICT: APPROVE" ]; then
+    echo "factory-land: the $who receipt does not APPROVE the exact tip $tip; ask the reviewer to restamp it" >&2
+    exit 3
+  fi
+  receipts+=("$f")
+done
+[ "${#receipts[@]}" -gt 0 ] || { echo "factory-land: no reviewer receipt for $bean in $reports" >&2; exit 3; }
+
+git -C "$wt" push -q origin "HEAD:refs/heads/$branch"
+
+title=$(beans show --json "$bean" | python3 -c "import sys,json;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d.get('title',''))") || {
+  echo "factory-land: warning: could not read the bean title; the author report carries no title" >&2
+  title=""
+}
+mkdir "$scratch/out"
+printf '# %s report (registering seat codex-coder, filed by the factory conductor)\n\nTip: %s\n\n%s\n\nReviewed by the factory reviewers at this exact tip (receipts in this directory). Details: the team implementation.md.\n' \
+  "$bean" "$tip" "$title" > "$scratch/out/codex-coder-$bean.md"
+scp -q -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes "$scratch/out/codex-coder-$bean.md" "${receipts[@]}" "$box:.local/share/fleet-reports/"
+
+remote="set -e; cd ~/app4; git fetch -q origin main $branch; W=\$HOME/foreman-ready/$short; if [ -d \$W ]; then git worktree remove --force \$W; fi; git worktree add -q -B $branch \$W origin/$branch; for d in '' backend frontend; do if [ -d ~/app4/\$d/node_modules ]; then ln -sfn ~/app4/\$d/node_modules \$W/\$d/node_modules; fi; done; echo marker > \$W/.foreman-marker; cd \$W; if [ \"\$(git rev-parse HEAD)\" != $tip ]; then echo 'factory-land: the lander worktree is not at the tip; push again' >&2; exit 4; fi; export PATH=\$HOME/.nvm/versions/node/v22.23.4/bin:\$HOME/.local/bin:\$W/tools/herdr-fleet/bin:\$PATH FLEET_BUN_BIN=\$HOME/.local/bin/bun FLEET_ID=rex; nohup setsid sg docker -c \"timeout 3200 scripts/fleet-land.sh $bean $branch\" > /tmp/ready-$bean.log 2>&1 < /dev/null & sleep 3; echo started $bean at $tip"
+ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 "$box" "$remote"
