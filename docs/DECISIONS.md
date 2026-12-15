@@ -12,3 +12,4 @@
 - **2026-12-14** Focus is the BigQuery migration; non-BigQuery teams are not started.
 - **2026-12-14** This repository holds the factory rules and the board, private, under the founder's personal account.
 - **2026-12-15** Two review rounds is a hard maximum. Extra rounds crept in as "final verification"; they are not allowed without the founder's word. Restamps of a new tip are not rounds.
+- **2026-12-15** The Kilo free-models router is the default for all coders; paid Kilo only on request.

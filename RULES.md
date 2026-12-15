@@ -12,7 +12,7 @@ The factory is a set of AI coding seats run by one **foreman** session (Claude) 
 - Cap on live teams: `FLEET_MAX_TEAMS` (7). It counts teams whose seats are running; parked READY teams do not count.
 - The foreman starts teams one at a time. Nothing starts teams on its own.
 - Never start more local-model (pi) coders than the local model host can hold: four at once exceeded the memory cap. Serialise them or use Kilo.
-- Coder models: Kilo paid is the default. The Kilo free router (`kilo/kilo-auto/free`) is allowed only for beans the founder named. pi (local models) is the fallback.
+- Coder models: the Kilo free-models router (`kilo/kilo-auto/free`) is the default for every coder (founder, 2026-12-15: learning from it is fine). Paid Kilo only on explicit request (it burned about $30 across two beans in a few hours). pi (local models) is the fallback; run at most two local pi coders at once.
 
 ## 3. Spec stage
 - Lead writes `requirements.md`; two reviewers from different harnesses review it; **two rounds maximum**.
