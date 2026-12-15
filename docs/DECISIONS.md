@@ -13,3 +13,4 @@
 - **2026-12-14** This repository holds the factory rules and the board, private, under the founder's personal account.
 - **2026-12-15** Two review rounds is a hard maximum. Extra rounds crept in as "final verification"; they are not allowed without the founder's word. Restamps of a new tip are not rounds.
 - **2026-12-15** The Kilo free-models router is the default for all coders; paid Kilo only on request.
+- **2026-12-15** Standing rule: after round 2 with CHANGES on fixable blockers, one Claude-lead finish round then a restamp-only check, without asking the founder (applied to 7y1z and gbx7). A second CHANGES at the restamp goes to the founder.
