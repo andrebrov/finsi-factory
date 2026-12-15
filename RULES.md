@@ -24,7 +24,7 @@ The factory is a set of AI coding seats run by one **foreman** session (Claude) 
 - TDD: a failing test first, then the minimal change. Build and every suite of each touched directory before reporting.
 - Work goes to the standing reviewers **only for complex tasks**: a migration, a money path, tenant isolation or security, a cross-service or many-file change, or a spec the coder could not close. Simple tasks: the coder runs build and tests and the foreman lands, with the one receipt the lander requires (section 6). The foreman does not read diffs itself; the team does.
 - A review runs the build and tests on the exact tip; it does not trust the coder's report. Verdict file: first line `VERDICT: APPROVE` or `VERDICT: CHANGES`, BLOCKING items separated from coder notes.
-- **Two rounds maximum.** A fix round appends commits; never rebase or amend after a CHANGES. A second CHANGES goes to the founder, who may allow one extra narrow round.
+- **Two rounds maximum, hard.** A fix round appends commits; never rebase or amend after a CHANGES. A second CHANGES goes to the founder before anything else is sent to a reviewer. No "final verification" or "extra narrow" round without the founder's explicit word for that bean (founder, 2026-12-15, after 4-5 rounds crept in). After a rebase or a fix commit a reviewer only restamps the exact new tip: same approval, no new findings, not a round.
 - Two strong reviewers (Opus and Sol) must approve; Carbon never approves alone but is run as a third pass on risky beans.
 - A rebase changes the tip. Approvals name an exact 40-character sha, so a rebase needs a restamp.
 - Hand a finished coder to the reviewers yourself; a team lead can sit idle for hours.

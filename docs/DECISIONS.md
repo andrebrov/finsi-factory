@@ -11,3 +11,4 @@
 - **2026-12-14** Read-only production measurement authorised (app4-hzt1); the laptop `.env` was copied to the factory host for it. Per-brand counts only.
 - **2026-12-14** Focus is the BigQuery migration; non-BigQuery teams are not started.
 - **2026-12-14** This repository holds the factory rules and the board, private, under the founder's personal account.
+- **2026-12-15** Two review rounds is a hard maximum. Extra rounds crept in as "final verification"; they are not allowed without the founder's word. Restamps of a new tip are not rounds.
