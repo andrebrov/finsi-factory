@@ -33,7 +33,7 @@ class Land(unittest.TestCase):
         self.reports = root / 'reports'
         self.reports.mkdir()
         (self.worktrees / 'app4-aaaa-coder-kilo-free').mkdir(parents=True)
-        shim(self.bin, 'git', f'echo "git $*" >> {self.log}\n[ "$3" = rev-parse ] && echo {TIP}\nexit 0')
+        shim(self.bin, 'git', f'echo "git $*" >> {self.log}\n[ "$3" = rev-parse ] && echo {TIP}\n[ "$3" = ls-remote ] && [ -n "${{REMOTE_SHA:-}}" ] && printf "%s\\trefs/heads/x\\n" "$REMOTE_SHA"\nexit 0')
         shim(self.bin, 'beans', 'echo \'[{"title": "Warehouse residual: something"}]\'')
         shim(self.bin, 'scp', f'echo "scp $*" >> {self.log}')
         shim(self.bin, 'ssh', f'echo "ssh $*" >> {self.log}')
@@ -42,9 +42,9 @@ class Land(unittest.TestCase):
         (self.reports / f'factory-{who}-reviewer-review-app4-aaaa-by-codex-coder.md').write_text(
             f'summary\n\nREVIEWED: {tip}\nVERDICT: {verdict}\n')
 
-    def run_land(self, bean='app4-aaaa'):
+    def run_land(self, bean='app4-aaaa', remote_sha=''):
         env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', FACTORY_REPORTS=str(self.reports),
-                   FACTORY_WORKTREES=str(self.worktrees), HOME=self.tmp.name)
+                   FACTORY_WORKTREES=str(self.worktrees), HOME=self.tmp.name, REMOTE_SHA=remote_sha)
         return subprocess.run(['bash', str(SCRIPT), bean], capture_output=True, text=True, env=env)
 
     def calls(self):
@@ -59,6 +59,28 @@ class Land(unittest.TestCase):
         self.assertIn('push -q origin HEAD:refs/heads/fleet/rex-codex-coder-aaaa', calls)
         self.assertIn('scp', calls)
         self.assertIn('fleet-land.sh app4-aaaa fleet/rex-codex-coder-aaaa', calls)
+
+    def test_a_new_branch_is_pushed_without_force(self):
+        self.receipt('opus')
+        self.assertEqual(self.run_land().returncode, 0)
+        self.assertNotIn('force-with-lease', self.calls())
+
+    def test_a_rewritten_branch_is_pushed_with_a_lease_pinned_to_the_remote_sha(self):
+        # a re-cut rewrites history: the plain push is rejected, so the push carries a lease on the exact remote sha
+        self.receipt('opus')
+        r = self.run_land(remote_sha=OTHER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'--force-with-lease=refs/heads/fleet/rex-codex-coder-aaaa:{OTHER}', self.calls())
+
+    def test_a_branch_already_at_the_tip_is_pushed_without_force(self):
+        self.receipt('opus')
+        self.assertEqual(self.run_land(remote_sha=TIP).returncode, 0)
+        self.assertNotIn('force-with-lease', self.calls())
+
+    def test_a_failing_ls_remote_stops_the_script(self):
+        self.receipt('opus')
+        shim(self.bin, 'git', f'[ "$3" = rev-parse ] && echo {TIP} && exit 0\n[ "$3" = ls-remote ] && exit 6\nexit 0')
+        self.assertEqual(self.run_land().returncode, 6)
 
     def test_no_worktree_is_refused_with_status_2(self):
         r = self.run_land('app4-zzzz')

@@ -142,5 +142,44 @@ class Release(unittest.TestCase):
         self.assertTrue(self.act(state=state, pending_migrations=[1301]).startswith('hold:migrations'))
 
 
+STATUS = '''READY:
+  app4-2zr5--1132 fleet/codex-coder-app4-2zr5-s2@00e0068 bean=app4-2zr5
+  app4-7y1z--1b9d fleet/rex-codex-coder-7y1z@1709dec8f [slice-after:{}] bean=app4-7y1z
+STACKING:
+GATING:
+  app4-5mze--aaaa 0123abcd
+DROPPED:
+  app4-8328--6379 fleet/rex-codex-coder-8328@271091967 cannot compose on frozen main
+'''
+
+
+class InFlight(unittest.TestCase):
+    def test_a_ready_bean_is_in_flight(self):
+        self.assertTrue(fc.bean_in_flight(STATUS, 'app4-7y1z'))
+
+    def test_a_gating_bean_is_in_flight(self):
+        self.assertTrue(fc.bean_in_flight(STATUS, 'app4-5mze'))
+
+    def test_a_dropped_bean_is_not_in_flight_and_may_be_registered_again(self):
+        self.assertFalse(fc.bean_in_flight(STATUS, 'app4-8328'))
+
+    def test_an_unknown_bean_is_not_in_flight(self):
+        self.assertFalse(fc.bean_in_flight(STATUS, 'app4-zzzz'))
+
+    def test_an_empty_status_has_nothing_in_flight(self):
+        self.assertFalse(fc.bean_in_flight('', 'app4-7y1z'))
+
+
+class ReleaseProgress(unittest.TestCase):
+    def test_production_running_the_released_sha_confirms_it(self):
+        self.assertEqual(fc.release_progress('51b4403c74' + '0' * 30, {'sha': '51b4403c74', 'at': 0}, 10), 'confirmed')
+
+    def test_a_started_release_that_has_not_moved_production_is_still_waiting(self):
+        self.assertEqual(fc.release_progress('cca2792886', {'sha': '51b4403c74', 'at': 100}, 200), 'waiting')
+
+    def test_a_release_that_never_reaches_production_fails_after_an_hour(self):
+        self.assertEqual(fc.release_progress('cca2792886', {'sha': '51b4403c74', 'at': 0}, 3601), 'failed')
+
+
 if __name__ == '__main__':
     unittest.main()

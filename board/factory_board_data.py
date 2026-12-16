@@ -101,7 +101,7 @@ def build_board(beans, records, dirs, stages, seats, main, now=None, prod='', to
     for bean_id, info in sorted(landed.items(), key=lambda kv: -(kv[1].get('at') or 0)):
         bean = by_id.get(bean_id)
         board['landed'].append(_card(bean, records.get(bean_id) or {'bean': bean_id},
-                                     {'sha': info.get('sha', ''), 'at': info.get('at') or int(now), 'deployed': False,
+                                     {'sha': info.get('sha', ''), 'at': info.get('at') or int(now), 'deployed': bool(info.get('deployed')),
                                       'release': False}))
     open_beans = [b for b in (beans or []) if b['id'] not in teams and b.get('type') != 'epic']
     key = lambda b: (PRIORITY_RANK.get(b.get('priority') or 'normal', 2), b.get('created_at') or '')  # noqa: E731
@@ -128,13 +128,13 @@ def build_board(beans, records, dirs, stages, seats, main, now=None, prod='', to
 PAGE = Path(__file__).resolve().parent.parent / 'web' / 'landing-board.html'
 
 
-def write_site(snap, site, team_home, main='', now=None, landed=None):
+def write_site(snap, site, team_home, main='', now=None, landed=None, prod=''):
     """Write index.html plus board.json, usage.json and asks.json: everything the page fetches, as static files."""
     now = time.time() if now is None else now
     records = {bean_id: dict(record, bean=bean_id) for bean_id, record in (snap.get('teams') or {}).items()}
     stages = {bean_id: record.get('stage') or 'starting' for bean_id, record in records.items()}
     dirs = {bean_id: Path(team_home) / bean_id for bean_id in records}
-    board = build_board(snap.get('beans'), records, dirs, stages, snap.get('seats'), main, now=now, landed=landed)
+    board = build_board(snap.get('beans'), records, dirs, stages, snap.get('seats'), main, now=now, prod=prod, landed=landed)
     usage = {'generated': now, 'window_days': 7, 'tasks': [], 'codex_limit': None, 'load': {}, 'limits': [], 'titles': {},
              'error': None, 'titles_sampled_at': now, 'age_seconds': 0.0, 'stale': False, 'live': True}
     asks = {'updated': time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now)), 'asks': [], 'needsFounder': [], 'order': []}

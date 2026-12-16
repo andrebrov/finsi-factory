@@ -117,6 +117,26 @@ def release_action(now, prod, main, undeployed, pending_migrations, state, stop_
     return 'release'
 
 
+def release_progress(prod, releasing, now):
+    """'confirmed' once production runs the released sha, 'failed' when an hour passes without it, else 'waiting'."""
+    if prod == releasing['sha'] or prod.startswith(releasing['sha'][:10]) or releasing['sha'].startswith(prod[:10]):
+        return 'confirmed'
+    return 'failed' if now - releasing['at'] > 3600 else 'waiting'
+
+
+def bean_in_flight(status_text, bean):
+    """True when the lander's `fleet-batch-land status` lists the bean in a live section (READY, STACKING, GATING).
+
+    A bean in DROPPED or a later section, or only in LANDED history, is not in flight and must be registered again."""
+    live = []
+    for line in status_text.splitlines():
+        header = line.strip()
+        if header in ('DROPPED:', 'LANDED:', 'HELD:', 'REFUSED:'):
+            break
+        live.append(line)
+    return any(f'{bean}--' in line for line in live)
+
+
 def load_state(path):
     try:
         return json.load(open(path))

@@ -65,3 +65,9 @@ The factory is a set of AI coding seats run by one **foreman** session (Claude) 
 - **Land.** A bean is registered READY only when every receipt at its exact tip says APPROVE (Opus and Sol when both reviewed, otherwise Opus) and none says CHANGES. One registration at a time on the lander. The team is dissolved once the bean is on main.
 - **Release.** Plan (preflight check plus a note to the lead), wait 20 minutes, release unless a lead mail says stop, hold or wait. Hold while any migration added since production is unapplied there. At most one release per two hours.
 Still human or reviewer work: review rounds and fixes, receipts (written by the reviewers), applying migrations, pin-weakened approvals.
+
+## Daily retro and publishing (founder standing order, 2026-12-16)
+1. Every day the foreman writes a retrospective in docs/retro/ (template TEMPLATE.md) and re-measures every row of docs/retro/LEARNINGS.md on its check date: KEPT, CHANGED or RETIRED.
+2. Every retro IMPLEMENTS its improvements, it does not only list them: each action becomes a bean and is built through the normal factory flow (test first, reviewed, landed or committed on the factory branch).
+3. Every retro PUBLISHES what was implemented into this repository: run scripts/publish.sh (mirrors the factory tooling per scripts/mapping.tsv, refuses credential-shaped strings), add the "Improvements implemented" section to that day's retro, commit and push.
+4. Jev (TypeSafe) is advisory only: pinned model version, 10 s timeout, answer accepted only if it is the argmax, failure means not_sure and no action; the key is TYPESAFE_API_KEY from ~/.config/rex-fleet/env (mode 600), never printed, never in argv, never in a repo, and no company, bean, path or branch text leaves the machine (structured features only).

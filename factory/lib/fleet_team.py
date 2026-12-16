@@ -50,8 +50,8 @@ def plan_spawn(bean, coder, env, existing, taken=None, title=None, sessions=None
     coder = coder or 'coder-kilo-paid'
     if coder in ('pi', 'coder-pi'):
         coder = choose_pi(coders, pi_counts or {})
-    if coder == FREE_ROUTER_CODER:
-        raise TeamError('the free-router coder never takes an app4 bean (open-source repositories only)')
+    # Founder 2026-12-15: the Kilo free-models router is the default coder model for every bean (learning from it is fine).
+    # It runs the coder-kilo-free role; the earlier "never an app4 bean" refusal is retired.
     if coder not in coders:
         raise TeamError(f'unknown coder {coder!r}; choose one of {" ".join(sorted(coders))}')
     models = _models(env)

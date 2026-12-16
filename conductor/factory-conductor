@@ -34,8 +34,8 @@ LOCK = HOME / '.rex-fleet/conductor.lock'
 KEY = HOME / '.ssh/factory_lander_ed25519'
 BOX = os.environ.get('FLEET_BOX', 'lander@91.99.42.179')
 MACBOOK = 'andreis-macbook-pro-2-rex.tailb9f30f.ts.net'
-PATHS = '/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
-ENV = dict(os.environ, PATH=PATHS + ':' + os.environ.get('PATH', ''))
+PATHS = '/Users/mactower/.local/bin:/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
+ENV = dict(os.environ, PATH=PATHS + ':' + os.environ.get('PATH', ''), FLEET_BOX_KEY=str(KEY), FLEET_BOX=BOX)
 
 
 def log(message):
@@ -143,7 +143,7 @@ def lander_busy():
 
 def lander_has(bean):
     out = ssh('export PATH=$HOME/.local/bin:$PATH; fleet-batch-land status 2>&1', timeout=90).stdout
-    return f'{bean}--' in out
+    return fc.bean_in_flight(out, bean)
 
 
 def needed_reviewers(bean):
@@ -241,6 +241,18 @@ def release(lines, state):
     added = run(['git', 'diff', '--name-only', f'{prod}..origin/main', '--', 'backend/src/db/migrations']).stdout.split()
     numbers = {int(re.match(r'.*/(\d+)_', f).group(1)) for f in added if re.match(r'.*/(\d+)_', f)}
     pending = sorted(numbers - applied_migrations()) if numbers else []
+    releasing = state.get('releasing')
+    if releasing:
+        progress = fc.release_progress(prod, releasing, fc.now())
+        if progress == 'confirmed':
+            state['last_release_at'] = fc.now()
+            state.pop('releasing', None)
+            log(f'release confirmed: production runs {prod[:10]}')
+            return 'released'
+        if progress == 'waiting':
+            return 'releasing'
+        log(f'release of {releasing["sha"][:10]} did not reach production within an hour (production runs {prod[:10]}); see conductor-release.log; will plan again')
+        state.pop('releasing', None)
     plan = state.get('plan') or {}
     mails = stop_mails(plan['at']) if plan and fc.now() - plan['at'] >= 60 else []
     action = fc.release_action(fc.now(), prod, main, undeployed, pending, state, mails)
@@ -254,7 +266,7 @@ def release(lines, state):
         log(f'release planned for {main[:10]} ({len(undeployed)} commits)')
     elif action == 'release':
         background([str(HERE / 'fleet-box-release')], 'conductor-release')
-        state['last_release_at'] = fc.now()
+        state['releasing'] = {'sha': main, 'at': fc.now()}
         state.pop('plan', None)
         log(f'release started for {main[:10]}')
     elif action.startswith('hold'):

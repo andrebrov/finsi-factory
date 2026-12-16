@@ -43,7 +43,15 @@ for who in opus sol; do
 done
 [ "${#receipts[@]}" -gt 0 ] || { echo "factory-land: no reviewer receipt for $bean in $reports" >&2; exit 3; }
 
-git -C "$wt" push -q origin "HEAD:refs/heads/$branch"
+# A re-cut rewrites history, so a plain push of the new tip is rejected as non-fast-forward. Read the remote branch
+# first; when it differs from the tip, push with a lease pinned to exactly that sha, so the push replaces only the
+# state we just saw and never someone else's newer push. A failing ls-remote stops the script (pipefail).
+remote_tip=$(git -C "$wt" ls-remote origin "refs/heads/$branch" | cut -f1)
+if [ -n "$remote_tip" ] && [ "$remote_tip" != "$tip" ]; then
+  git -C "$wt" push -q "--force-with-lease=refs/heads/$branch:$remote_tip" origin "HEAD:refs/heads/$branch"
+else
+  git -C "$wt" push -q origin "HEAD:refs/heads/$branch"
+fi
 
 title=$(beans show --json "$bean" | python3 -c "import sys,json;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d.get('title',''))") || {
   echo "factory-land: warning: could not read the bean title; the author report carries no title" >&2

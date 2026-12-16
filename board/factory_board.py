@@ -436,7 +436,7 @@ def collect(repo, cap=12, cost_path=None, now=None):
 def landed_on_main(repo):
     """Beans whose commits reached origin/main in the last 48 h: {bean: {sha, at}}, newest commit wins."""
     found = {}
-    log = _run(['git', '-C', str(repo), 'log', 'origin/main', '--since=48.hours.ago', '--format=%h\t%ct\t%s'], timeout=20)
+    log = _run(['git', '-C', str(repo), 'log', 'origin/main', '--since=48.hours.ago', '--format=%H\t%ct\t%s'], timeout=20)
     for line in log.splitlines():
         sha, _, rest = line.partition('\t')
         at, _, subject = rest.partition('\t')
@@ -444,8 +444,28 @@ def landed_on_main(repo):
             continue
         for bean in set(re.findall(r'app4-[a-z0-9]{4}', subject)):
             if bean not in found and at.isdigit():
-                found[bean] = {'sha': sha, 'at': int(at)}
+                found[bean] = {'sha': sha[:10], 'full': sha, 'at': int(at)}
     return found
+
+
+def production_sha():
+    """The sha production runs, read from the lander's newest release status. Empty when it cannot be read."""
+    key = os.environ.get('FLEET_BOX_KEY') or str(Path.home() / '.ssh/factory_lander_ed25519')
+    box = os.environ.get('FLEET_BOX', 'lander@91.99.42.179')
+    out = _run(['ssh', '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', box,
+                'grep -h DEPLOYED_SHA= $(ls -t ~/release/box-release-*.status | head -12) | head -1'], timeout=20)
+    found = re.search(r'DEPLOYED_SHA=([0-9a-f]{40})', out or '')
+    return found.group(1) if found else ''
+
+
+def mark_deployed(repo, landed, prod):
+    """Flag each landing already contained in the production sha; leave all undeployed when prod is unknown."""
+    if not prod:
+        return landed
+    behind = set(_run(['git', '-C', str(repo), 'rev-list', f'{prod}..origin/main'], timeout=20).split())
+    for info in landed.values():
+        info['deployed'] = bool(info.get('full')) and info['full'] not in behind
+    return landed
 
 
 def main(argv=None):
@@ -463,7 +483,8 @@ def main(argv=None):
         team_home = Path(os.environ.get('REX_TEAM_HOME') or Path.home() / '.rex-fleet/teams')
         _run(['git', '-C', args.repo, 'fetch', '-q', 'origin', 'main'], timeout=40)
         main = _run(['git', '-C', args.repo, 'rev-parse', '--short', 'origin/main'], timeout=10).strip()
-        factory_board_data.write_site(snap, args.site, team_home, main=main, landed=landed_on_main(args.repo))
+        prod = production_sha()
+        factory_board_data.write_site(snap, args.site, team_home, main=main, landed=mark_deployed(args.repo, landed_on_main(args.repo), prod), prod=prod[:10])
         print(args.site)
         return 0
     if args.json:

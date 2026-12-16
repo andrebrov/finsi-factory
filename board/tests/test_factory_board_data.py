@@ -100,6 +100,13 @@ class Lanes(unittest.TestCase):
         board = self.build([], landed={'app4-bbbb': {'sha': 'abc', 'at': 5}})
         self.assertEqual([c['id'] for c in board['landed']], ['app4-bbbb'])
 
+    def test_a_landed_bean_that_production_already_runs_is_marked_deployed(self):
+        board = self.build([], landed={'app4-bbbb': {'sha': 'a', 'at': 5, 'deployed': True},
+                                       'app4-cccc': {'sha': 'b', 'at': 6, 'deployed': False}})
+        by_id = {c['id']: c for c in board['landed']}
+        self.assertTrue(by_id['app4-bbbb']['deployed'])
+        self.assertFalse(by_id['app4-cccc']['deployed'])
+
     def test_a_team_that_needs_the_founder_is_held_with_its_reason(self):
         t = Team(self.root, 'app4-eeee', needs='# app4-eeee needs the founder: sink threading touches 45 files\n\nmore')
         board = self.build([t])

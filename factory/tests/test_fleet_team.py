@@ -56,9 +56,10 @@ class Spawn(unittest.TestCase):
     def test_the_cap_still_admits_a_team_below_it(self):
         ft.plan_spawn('app4-jet7', None, ENV, existing=['app4-aaaa', 'app4-bbbb'])
 
-    def test_the_free_router_coder_is_refused_for_an_app4_bean(self):
-        with self.assertRaisesRegex(ft.TeamError, 'free-router'):
-            ft.plan_spawn('app4-jet7', 'coder-kilo-free', ENV, existing=[])
+    def test_the_free_router_coder_takes_an_app4_bean(self):
+        # Founder 2026-12-15: the free-models router is the default coder model for every bean.
+        plan = ft.plan_spawn('app4-jet7', 'coder-kilo-free', ENV, existing=[])
+        self.assertIn('app4-jet7-coder-kilo-free', [m['seat'] for m in plan['members']])
 
     def test_an_unknown_coder_is_refused(self):
         with self.assertRaisesRegex(ft.TeamError, 'unknown coder'):
@@ -272,7 +273,7 @@ class Prompts(unittest.TestCase):
 
 class PiTrust(unittest.TestCase):
     FIX = Path(__file__).resolve().parent / 'fixtures/pi'
-    WT = '/Users/USER/.rex-fleet/worktrees/finsi-os/app4-h2ys-coder-pi-inkling'
+    WT = '/Users/mactower/.rex-fleet/worktrees/finsi-os/app4-h2ys-coder-pi-inkling'
 
     def dialog(self):
         return (self.FIX / 'trust-dialog.vt').read_text(encoding='utf-8', errors='replace')
