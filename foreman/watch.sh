@@ -3,7 +3,7 @@
 set -uo pipefail
 cd ~/finsi-os
 R=~/.local/share/fleet-reports; S=/tmp/claude-501/overnight/seen; mkdir -p $S
-BEANS="8328:app4-8328-coder-kilo-paid cax6:app4-cax6-coder-agent ng9a:app4-ng9a-coder-agent iood:app4-iood-coder-agent i36z:app4-i36z-coder-agent 56xq:app4-56xq-coder-agent ic5i:app4-ic5i-coder-agent"
+BEANS="8328:app4-8328-coder-kilo-paid cax6:app4-cax6-coder-agent ng9a:app4-ng9a-coder-agent iood:app4-iood-coder-agent i36z:app4-i36z-coder-agent"
 emit(){ k=$(printf '%s' "$1" | md5 -q); [ -e $S/$k ] || { touch $S/$k; echo "$1"; }; }
 while true; do
   git fetch -q origin main 2>/dev/null
@@ -18,7 +18,7 @@ while true; do
       case "$l" in *"REVIEWED: $tip VERDICT: APPROVE"*) ok=$((ok+1));; *"REVIEWED: $tip VERDICT: CHANGES"*) ch="$ch $who";; esac
     done
     [ "$ok" = 2 ] && emit "BOTH APPROVE: $b at ${tip:0:10}: verify composes onto main, then register with factory-land (one at a time) and mail Sulu the tip"
-    [ -n "$ch" ] && emit "CHANGES ($b ${tip:0:10}) from:$ch : if this bean had a round-1 CHANGES before, THIS is a restamp and goes to the founder; otherwise it is round 1: send the findings to the implementer"
+    [ -n "$ch" ] && emit "CHANGES at the restamp ($b ${tip:0:10}) from:$ch : goes to the founder; read the receipt, do not loop"
     c=$(git log origin/main --format='%h %s' -100 | grep -E "app4-$b" | head -1); [ -n "$c" ] && emit "LANDED ON MAIN: $b: $c"
   done
   for t in ~/.rex-fleet/teams/app4-*/needs-you.md; do [ -f $t ] || continue; d=$(dirname $t); b=$(basename $d); if [ ! -f $d/decisions.md ] || [ $t -nt $d/decisions.md ]; then emit "TEAM WAITING ON FOREMAN: $b $(stat -f %m $t)"; fi; done
