@@ -2,8 +2,7 @@
 # restamp.sh <bean> <old-approved-tip> <new-tip> "<what changed in one paragraph>": move the factory worktree to the new tip and send Opus and Sol a TREE-EQUIVALENCE restamp request (no new findings; CHANGES goes to the founder)
 set -uo pipefail
 b="$1"; old="$2"; new=$(git -C ~/finsi-os rev-parse "$3"); note="$4"; cd ~/finsi-os
-case $b in 8328) wt=app4-8328-coder-kilo-paid;; *) wt=app4-$b-coder-agent;; esac
-W=$(ls -d ~/.rex-fleet/worktrees/finsi-os/${wt}* | head -1); git -C $W reset -q --hard $new || exit 2
+W=$(ls -d ~/.rex-fleet/worktrees/finsi-os/app4-$b-coder-* 2>/dev/null | head -1); [ -n "$W" ] || { echo "restamp: no coder worktree for $b" >&2; exit 2; }; git -C $W reset -q --hard $new || exit 2
 git fetch -q origin main; echo "$b tip=${new:0:10} behind-main=$(git -C $W rev-list --count HEAD..origin/main) conflicts-vs-main=$(git -C $W merge-tree --write-tree --name-only origin/main $new 2>&1 | grep -c CONFLICT)"
 R=~/.local/share/fleet-reports; d=~/.rex-fleet/teams/app4-$b; mkdir -p $d
 for who in opus sol; do

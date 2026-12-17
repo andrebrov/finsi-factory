@@ -21,6 +21,9 @@ BEAN_RE = re.compile(r'app4-[a-z0-9]{4}')
 STOP_RE = re.compile(r'\b(stop|hold|wait|do not release|don\'t release|not now)\b', re.I)
 TOPIC_WORDS = ('warehouse', 'bigquery', 'native', 'copilot', 'ads warehouse', 'reports')
 SKIP_TAGS = ('founder', 'awaiting-founder', 'not-for-seats')
+# The newest status file (by its timestamped name) that HOLDS a deployed sha. A window over the newest N files breaks as soon
+# as preflight runs write more than N sha-less files after the last deployment (2026-12-16: conductor raised, board said 85 not live).
+PROD_SHA_REMOTE = 'f=$(grep -l DEPLOYED_SHA= ~/release/box-release-*.status 2>/dev/null | sort | tail -1); [ -z "$f" ] || grep -h DEPLOYED_SHA= "$f" | tail -1; true'
 
 
 # --- keepfull ---------------------------------------------------------------------------------------------------
@@ -84,13 +87,152 @@ def ready_to_land(receipts, tip, needed):
     return bool(needed) and all(verdicts.get(who) == 'APPROVE' for who in needed)
 
 
-def land_action(bean, tip, receipts, needed, on_main, registered, lander_busy):
-    """'dissolve' once on main; 'register' when ready and idle; otherwise None."""
+def land_action(bean, tip, receipts, needed, on_main, registered, lander_busy, spent=()):
+    """'dissolve' once on main; 'register' when ready and idle; otherwise None.
+
+    A tip the lander already dropped or refused (spent) is never registered again; only a new tip is."""
     if on_main:
         return 'dissolve'
-    if registered or lander_busy:
+    if registered or lander_busy or tip in spent:
         return None
     return 'register' if ready_to_land(receipts, tip, needed) else None
+
+
+# --- registration state, keyed by (bean, tip) ---------------------------------------------------------------------
+
+REGISTRATION_STALL_SECONDS = 15 * 60
+REFUSAL_EXIT_CODES = (10, 11, 12, 13, 14)
+_REFUSAL_MARKERS = ('REFUSED READY', 'READY refused')
+_SECTIONS = ('READY:', 'STACKING:', 'GATING:', 'DROPPED:', 'LANDED:', 'LANDED SLICES:')
+
+
+def normalize_registered(raw):
+    """{bean: {'tip': str|None, 'at': int}}; the old {bean: int} shape loads with a None tip."""
+    out = {}
+    for bean, value in (raw or {}).items():
+        if isinstance(value, dict):
+            out[bean] = {'tip': value.get('tip'), 'at': int(value.get('at') or 0)}
+        else:
+            out[bean] = {'tip': None, 'at': int(value or 0)}
+    return out
+
+
+def is_refusal_exit(code):
+    """factory-land exit codes 10-14 are deterministic content refusals (they spend the tip); everything else is transient."""
+    return code in REFUSAL_EXIT_CODES
+
+
+def apply_outcome(state, bean, tip, outcome):
+    """Apply a registration_outcome to the state: a clear unregisters the bean and spends its tip (never a None tip)."""
+    if outcome[0] != 'clear':
+        return
+    state.setdefault('registered', {}).pop(bean, None)
+    spent = state.setdefault('spent', {})
+    if tip is not None:
+        tips = spent.setdefault(bean, [])
+        if tip not in tips:
+            tips.append(tip)
+
+
+def _sections(status_text):
+    section = None
+    for line in status_text.splitlines():
+        if line.strip() in _SECTIONS and not line.startswith(' '):
+            section = line.strip()
+            continue
+        yield section, line
+
+
+def _tips_match(registered, printed):
+    if not registered or len(printed) < 7 or len(registered) < 7:
+        return False
+    return registered.startswith(printed) or printed.startswith(registered)
+
+
+def lander_tip_state(status_text, bean, tip):
+    """'same' when a live section lists the bean at this tip, 'other' when it lists the bean at a different tip, else 'absent'.
+
+    Registrations are keyed by (bean, tip): a live record for an older tip must never be adopted as the newer local tip."""
+    seen = False
+    for section, line in _sections(status_text):
+        if section not in ('READY:', 'STACKING:', 'GATING:'):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].startswith(f'{bean}--'):
+            continue
+        seen = True
+        # the tip field by section format: READY `<record> <branch>@<tip> [flags] bean=<id>`; STACKING/GATING `<record> <tip>`.
+        # Sha-looking text in flags, hold reasons and dependencies is never the record's tip.
+        field = parts[1].rsplit('@', 1)[1] if section == 'READY:' and '@' in parts[1] else (parts[1] if section != 'READY:' else '')
+        if re.fullmatch(r'[0-9a-f]{7,40}', field) and _tips_match(tip, field):
+            return 'same'
+    return 'other' if seen else 'absent'
+
+
+def log_tail_command(path):
+    """Remote command: the tail of a registration log. A MISSING log (not even a symlink there) is an empty read (exit 0); any other lookup or read error (a symlink loop, a permission failure) exits
+    non-zero so the caller raises instead of reading a failed read as 'no READY line' (a stall)."""
+    return f'if [ -e {path} ] || [ -L {path} ]; then tail -n 30 {path}; fi'
+
+
+def registration_outcome(status_text, log_tail, bean, tip, age_seconds, process_alive, stall_seconds=REGISTRATION_STALL_SECONDS):
+    """('keep', notice) or ('clear', reason) for one registered bean, from what the lander shows now.
+
+    process_alive: True, False, or None (unknown: the ssh read failed). Rules in order, first match wins (decision 3, round 3):
+    DROPPED for this exact tip; a live section (READY/STACKING/GATING); under 15 minutes old; unknown process; a refusal
+    line in the log; stalled (process gone, in no section, no READY or refusal line); otherwise keep."""
+    for section, line in _sections(status_text):
+        if section == 'DROPPED:' and f'{bean}--' in line:
+            found = re.search(r'@([0-9a-f]{7,40})', line)
+            if found and _tips_match(tip, found.group(1)):
+                return 'clear', f'dropped by the lander: {line.strip()}'
+    if bean_in_flight(status_text, bean):
+        for section, line in _sections(status_text):
+            held = re.search(r'\[held:([^\]]*)\]', line)
+            if section == 'READY:' and f'{bean}--' in line and held:
+                return 'keep', f'held: {held.group(1)}'
+        return 'keep', ''
+    if age_seconds < stall_seconds:
+        return 'keep', ''
+    if process_alive is None:
+        return 'keep', ''
+    lines = [l.strip() for l in (log_tail or '').splitlines() if l.strip()]
+    for line in lines:
+        if any(m in line for m in _REFUSAL_MARKERS) or f'do not name {bean}' in line:
+            return 'clear', line
+    if process_alive is False and not any(re.search(r'\bREADY\b', l) for l in lines):
+        return 'clear', 'stalled: registration process ended with no READY or refusal'
+    return 'keep', ''
+
+
+# --- start gate: bean status on origin/main -------------------------------------------------------------------------
+
+def bean_status_on_main(file_text):
+    """The `status:` value in the front matter of a bean file, or None."""
+    lines = file_text.splitlines()
+    if not lines or lines[0].strip() != '---':
+        return None
+    for line in lines[1:]:
+        if line.strip() == '---':
+            return None
+        found = re.match(r'status:\s*(\S+)\s*$', line)
+        if found:
+            return found.group(1)
+    return None
+
+
+def startable(status, has_team):
+    """A bean may start when it is todo, or in-progress with a team record."""
+    return status == 'todo' or (status == 'in-progress' and bool(has_team))
+
+
+def start_gate(main_status, local_status, has_team):
+    """(start?, reason). origin/main's status is the truth; a bean absent from main falls back to a startable local status."""
+    if main_status is not None:
+        ok = startable(main_status, has_team)
+        return ok, f'{main_status} on origin/main'
+    ok = startable(local_status, has_team)
+    return ok, f'absent on origin/main; local status {local_status}'
 
 
 # --- release ----------------------------------------------------------------------------------------------------

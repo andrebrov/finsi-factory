@@ -450,10 +450,11 @@ def landed_on_main(repo):
 
 def production_sha():
     """The sha production runs, read from the lander's newest release status. Empty when it cannot be read."""
+    import factory_conductor  # lazy, like factory_board_data below: one shared command for the conductor and the board
     key = os.environ.get('FLEET_BOX_KEY') or str(Path.home() / '.ssh/factory_lander_ed25519')
     box = os.environ.get('FLEET_BOX', 'lander@91.99.42.179')
     out = _run(['ssh', '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', box,
-                'grep -h DEPLOYED_SHA= $(ls -t ~/release/box-release-*.status | head -12) | head -1'], timeout=20)
+                factory_conductor.PROD_SHA_REMOTE], timeout=20)
     found = re.search(r'DEPLOYED_SHA=([0-9a-f]{40})', out or '')
     return found.group(1) if found else ''
 

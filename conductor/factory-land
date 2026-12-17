@@ -1,40 +1,78 @@
 #!/bin/bash
 # factory-land <bean>: register one reviewed factory bean READY on the lander, from the Studio.
 # The recipe that took a day to learn (2026-12-15), as code. Refuses unless every receipt at the exact tip says APPROVE.
+#   0. admit the tip the way the lander will (app4-c4uj), BEFORE anything leaves this machine:
+#        D1 every unlanded non-merge commit SUBJECT names the bean (the lander's own gate; a body trailer does not count)
+#        D2 every migration the branch adds is listed in the lander's held-migrations.txt
+#        D3 the static Bun pin/ratchet check passes on a scratch tree of the exact tip
+#        D4 `git merge-tree` against current origin/main conflicts only in generated/pin files
+#        E  replaying the unlanded commits one at a time onto origin/main (the lander's restack) applies
+#      The "unlanded" selection and the generated/pin policy are the lander's OWN helpers (fleet_batch_atoms.py,
+#      fleet_batch_generated.py), taken from origin/main's tree through `git archive` into a scratch directory and
+#      called read-only; this branch's copies are stale and never used.
 #   1. push fleet/rex-codex-coder-<bean> at the coder worktree's HEAD
 #   2. file the author report (Tip: header) and copy it and the receipts to the lander's reports directory
 #   3. a worktree under ~/foreman-ready/<bean> on the lander with an untracked marker (so the parity helper replays in a
 #      detached copy), node_modules links, the pinned node 22.23.4, FLEET_BUN_BIN, FLEET_ID=rex
 #   4. fleet-land.sh under the docker group, detached; log in /tmp/ready-<bean>.log on the lander
 # Never removes /tmp/fleet-ready-bun-parity-* (a parallel registration needs its scratch tree).
-# Exit codes: 0 started, 2 no coder worktree, 3 receipt missing or not APPROVE at the exact tip, 4 lander worktree
-# not at the tip; any other failure of git, scp or ssh stops the script with that tool's own status.
-set -euo pipefail
+#
+# Exit codes. Deterministic content refusals (the conductor spends the tip, a new tip is needed):
+#   10 a commit subject does not name the bean   11 a new migration is not in held-migrations.txt   12 pin/ratchet refusal
+#   13 a commit does not replay onto origin/main 14 merge-tree conflicts outside generated/pin files
+# Everything else is transient and never spends a tip. No external tool's own exit status is ever returned (a tool that
+# exits 11 must not read as "held migration"); each failure maps to:
+#   2 no coder worktree, 3 receipt missing or not APPROVE at the exact tip, 4 the lander worktree is not at the tip,
+#   20 git fetch, 21 held list unreadable, 22 pin check could not run (fail closed), 23 replay/merge-tree could not run
+#   (scratch worktree, helper copy, git older than 2.38), 24 git ls-remote, 25 git push, 26 scp, 27 ssh, 28 any other
+#   admission-tool failure (git, beans, mktemp, a python helper crash).
+set -Eeuo pipefail
+# Structural guarantee: any command that fails without an explicit handler ends the script with 28, never with that
+# tool's own status (a tail/sed/cat that exits 11 must not read as a held-migration refusal, 10-14 spend a tip).
+trap 'echo "factory-land: a tool failed unexpectedly (line $LINENO); nothing was admitted, try again" >&2; exit 28' ERR
 
-bean="${1:?usage: factory-land app4-xxxx}"
+bean="${1:?usage: factory-land app4-xxxx [tip]}"
+expect_tip="${2:-}"
 short="${bean#app4-}"
 key="${FACTORY_LANDER_KEY:-$HOME/.ssh/factory_lander_ed25519}"
 box="${FLEET_BOX:-lander@91.99.42.179}"
 reports="${FACTORY_REPORTS:-$HOME/.local/share/fleet-reports}"
 worktrees="${FACTORY_WORKTREES:-$HOME/.rex-fleet/worktrees/finsi-os}"
-scratch=$(mktemp -d)
-cleanup() { rm -rf "$scratch"; return 0; }
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+policy="$here/../lib/factory_land_policy.py"
+fail() { echo "factory-land: $2" >&2; exit "$1"; }
+wt=""
+scratch=$(mktemp -d) || fail 28 "could not create a scratch directory"
+cleanup() {
+  local d
+  for d in "$scratch/tip" "$scratch/replay"; do
+    if [ -d "$d" ] && [ -n "$wt" ]; then
+      git -C "$wt" worktree remove --force "$d" >/dev/null 2>&1 || echo "factory-land: warning: could not remove scratch worktree $d" >&2
+    fi
+  done
+  if [ -n "$wt" ]; then
+    git -C "$wt" worktree prune >/dev/null 2>&1 || echo "factory-land: warning: git worktree prune failed" >&2
+  fi
+  rm -rf "$scratch"
+  return 0
+}
 trap cleanup EXIT
 
-wt=""
 shopt -s nullglob
 for candidate in "$worktrees/$bean"-coder-*; do wt="$candidate"; break; done
 shopt -u nullglob
 [ -n "$wt" ] || { echo "factory-land: no coder worktree for $bean under $worktrees; start the team first" >&2; exit 2; }
-tip=$(git -C "$wt" rev-parse HEAD)
+tip=$(git -C "$wt" rev-parse HEAD) || fail 28 "git rev-parse HEAD failed in $wt"
+[ -z "$expect_tip" ] || [ "$expect_tip" = "$tip" ] \
+  || fail 3 "the worktree HEAD $tip is not the tip $expect_tip the conductor decided on; the coder moved it, try again on the next tick"
 branch="fleet/rex-codex-coder-$short"
 
 receipts=()
 for who in opus sol; do
   f="$reports/factory-$who-reviewer-review-$bean-by-codex-coder.md"
   [ -f "$f" ] || continue
-  last=$(tail -2 "$f" | tr '\n' ' ')
-  last="${last% }"
+  last=$(tail -2 "$f") || fail 28 "could not read the receipt $f"
+  last="${last//$'\n'/ }"
   if [ "$last" != "REVIEWED: $tip VERDICT: APPROVE" ]; then
     echo "factory-land: the $who receipt does not APPROVE the exact tip $tip; ask the reviewer to restamp it" >&2
     exit 3
@@ -43,24 +81,186 @@ for who in opus sol; do
 done
 [ "${#receipts[@]}" -gt 0 ] || { echo "factory-land: no reviewer receipt for $bean in $reports" >&2; exit 3; }
 
-# A re-cut rewrites history, so a plain push of the new tip is rejected as non-fast-forward. Read the remote branch
-# first; when it differs from the tip, push with a lease pinned to exactly that sha, so the push replaces only the
-# state we just saw and never someone else's newer push. A failing ls-remote stops the script (pipefail).
-remote_tip=$(git -C "$wt" ls-remote origin "refs/heads/$branch" | cut -f1)
-if [ -n "$remote_tip" ] && [ "$remote_tip" != "$tip" ]; then
-  git -C "$wt" push -q "--force-with-lease=refs/heads/$branch:$remote_tip" origin "HEAD:refs/heads/$branch"
-else
-  git -C "$wt" push -q origin "HEAD:refs/heads/$branch"
+# --- admission: everything the lander will refuse, checked before the first push -----------------------------------
+ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20)
+git -C "$wt" fetch -q origin main || fail 20 "git fetch origin main failed in $wt; nothing was pushed, try again"
+main_sha=$(git -C "$wt" rev-parse --verify "origin/main^{commit}") || fail 28 "cannot resolve origin/main in $wt"
+base=$(git -C "$wt" merge-base origin/main "$tip") || fail 28 "no merge-base between origin/main and $tip"
+
+# The lander's own helpers, from origin/main (the factory branch's copies are stale), read-only in a scratch directory.
+mkdir "$scratch/main" "$scratch/state" || fail 28 "could not create scratch directories"
+git -C "$wt" archive origin/main tools/herdr-fleet/lib | tar -x -C "$scratch/main" \
+  || fail 23 "could not copy the lander's helpers from origin/main (git archive); nothing was pushed"
+lib="$scratch/main/tools/herdr-fleet/lib"
+export PYTHONDONTWRITEBYTECODE=1
+commits=$(python3 "$lib/fleet_batch_atoms.py" unlanded "$wt" "$tip" "$main_sha" "$scratch/state") \
+  || fail 28 "the lander's unlanded selection (fleet_batch_atoms.py unlanded) failed"
+
+# D1: only the SUBJECT speaks for a commit; a commit touching nothing but this bean's own file is also its own.
+foreign=""
+for c in $commits; do
+  subject=$(git -C "$wt" log -1 --format=%s "$c") || fail 28 "git log failed for $c"
+  files=$(git -C "$wt" show --name-only --format= "$c") || fail 28 "git show failed for $c"
+  named=0
+  rc=0; grep -qiw -- "$bean" <<<"$subject" || rc=$?
+  case "$rc" in 0) named=1 ;; 1) ;; *) fail 28 "grep failed on the subject of $c" ;; esac
+  if [ "$named" = 0 ]; then
+    only_bean=0
+    if [ -n "$files" ]; then
+      rc=0; grep -qv "^\.beans/$bean--" <<<"$files" || rc=$?
+      case "$rc" in 0) ;; 1) only_bean=1 ;; *) fail 28 "grep failed on the files of $c" ;; esac
+    fi
+    if [ "$only_bean" = 0 ]; then foreign="$foreign
+  ${c:0:9} $subject"; fi
+  fi
+done
+[ -z "$foreign" ] || fail 10 "$branch carries commit(s) whose SUBJECT does not name $bean (a body trailer does not count; the lander refuses READY): reword or restamp them, then ask the reviewers to restamp the new tip.$foreign"
+
+# D2: a migration the tip adds and main does not have must be in the lander's held list. The rule is the lander's own
+# (fleet_pending_migrations.inventory(tip) - inventory(origin/main): top-level NNN_name.sql files, judged on the trees).
+new_migrations=()
+added=$(python3 "$policy" migrations "$lib" "$wt" "$main_sha" "$tip") || fail 28 "the lander's migration inventory (fleet_pending_migrations.py) failed"
+while IFS= read -r f; do  # one inventory entry per line: a filename may contain spaces
+  [ -n "$f" ] || continue
+  new_migrations+=("$f")
+done <<<"$added"
+if [ "${#new_migrations[@]}" -gt 0 ]; then
+  held=$(ssh "${ssh_opts[@]}" "$box" 'cat ~/.config/herdr/held-migrations.txt') \
+    || fail 21 "could not read held-migrations.txt on the lander; nothing was pushed, try again (never read as all held)"
+  listed=$(sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$held") || fail 28 "sed failed on the held list"
+  missing=""
+  for name in "${new_migrations[@]}"; do
+    rc=0; grep -qxF -- "$name" <<<"$listed" || rc=$?
+    case "$rc" in 0) ;; 1) missing="$missing
+  $name" ;; *) fail 28 "grep failed on the held list" ;; esac
+  done
+  [ -z "$missing" ] || fail 11 "migration(s) not listed or applied on the lander (held-migrations.txt); the lander refuses READY with 'production migration status unavailable'. Back up ~/.config/herdr/held-migrations.txt, then add these exact lines (this tool never writes it):$missing"
 fi
 
-title=$(beans show --json "$bean" | python3 -c "import sys,json;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d.get('title',''))") || {
-  echo "factory-land: warning: could not read the bean title; the author report carries no title" >&2
-  title=""
+# D3: the static Bun pin/ratchet check, on a scratch tree of the EXACT tip (never the coder's possibly dirty worktree).
+command -v node >/dev/null 2>&1 || fail 22 "node is not available, so the pin check cannot run; nothing was admitted (fail closed)"
+[ -d "$wt/node_modules" ] || fail 22 "$wt/node_modules is missing, so the pin check cannot run; install dependencies in the coder worktree (fail closed)"
+git -C "$wt" worktree add -q --detach "$scratch/tip" "$tip" || fail 22 "could not create a scratch tree of $tip for the pin check"
+for d in . backend frontend; do
+  if [ -d "$wt/$d/node_modules" ] && [ -d "$scratch/tip/$d" ]; then
+    ln -s "$wt/$d/node_modules" "$scratch/tip/$d/node_modules" || fail 22 "could not link node_modules into the scratch tree"
+  fi
+done
+wrapper=$(cat <<'JS'
+import { checkBunRatchet } from './scripts/git-hooks/prepush-bun-ratchet.mjs';
+import { admit, bunParityReadyRefusal } from './scripts/git-hooks/prepush-bun-parity-ready.mjs';
+const [root, base, tip] = process.argv.slice(1);
+try {
+  checkBunRatchet(root, base, tip);
+} catch (error) {
+  if (/^BUN_RATCHET_/.test(String(error && error.message))) { console.error(error.message); console.log('FACTORY_LAND_PIN_REFUSED'); process.exit(3); }
+  throw error;
 }
-mkdir "$scratch/out"
+const stale = admit(root, base, tip);
+if (stale.length) { console.error(bunParityReadyRefusal(stale)); console.log('FACTORY_LAND_PIN_REFUSED'); process.exit(3); }
+JS
+)
+rc=0
+# stdout is the wrapper's verdict channel (only its own exact line counts); stderr is diagnostics, kept apart
+pin_out=$(trap - ERR; cd "$scratch/tip" && node --input-type=module -e "$wrapper" "$scratch/tip" "$base" "$tip" 2> "$scratch/pin.err") || rc=$?
+pin_err=$(cat "$scratch/pin.err") || fail 28 "could not read the pin check diagnostics"
+# exit 3 is a pin verdict only when stdout holds the wrapper's exact verdict line; any other node exit (diagnostic text included) is "could not run"
+if [ "$rc" = 3 ] && ! grep -qxF FACTORY_LAND_PIN_REFUSED <<<"$pin_out"; then rc=99; fi
+case "$rc" in
+  0) ;;
+  3) echo "$pin_err" >&2; fail 12 "the static Bun pin/ratchet check refuses $tip (the lander would refuse READY); repair the pin on a new tip" ;;
+  *) echo "$pin_out" >&2; echo "$pin_err" >&2; fail 22 "the pin check could not run (node exited $rc); nothing was admitted (fail closed)" ;;
+esac
+
+# D4: a merge against current origin/main may conflict only in files the lander regenerates.
+mt_rc=0
+mt_out=$(git -C "$wt" merge-tree --write-tree --name-only origin/main "$tip") || mt_rc=$?
+case "$mt_rc" in
+  0) ;;
+  1)
+    # exit 1 is a conflict verdict only when merge-tree printed a tree id first; any other exit-1 tool is a failure
+    [[ "${mt_out%%$'\n'*}" =~ ^[0-9a-f]{40}$ ]] || fail 23 "git merge-tree exited 1 without a tree id; treating it as a tool failure, nothing was pushed"
+    conflicted=$(sed '1d; /^$/,$d' <<<"$mt_out") || fail 23 "could not parse the merge-tree conflicts"
+    cls=$(python3 "$policy" classify "$lib" "$wt" "$main_sha" --defer-template -- $conflicted) || fail 23 "the lander's generated/pin policy could not be read (classify failed); nothing was pushed"
+    case "$cls" in
+      "VERDICT admitted") echo "factory-land: note: merge-tree conflicts only in files the lander regenerates (admitted): ${conflicted//$'\n'/ }" >&2 ;;
+      "VERDICT refused") fail 14 "merging $tip into current origin/main conflicts outside the generated/pin files; rebase the branch. Conflicted paths:
+$conflicted" ;;
+      *) fail 23 "the lander's generated/pin policy gave no verdict; nothing was pushed" ;;
+    esac ;;
+  *) fail 23 "git merge-tree --write-tree could not run (exit $mt_rc; git older than 2.38?); nothing was pushed" ;;
+esac
+
+# E: replay the unlanded non-merge commits one at a time onto origin/main, as the lander's restack does. A resolved merge
+# commit does not satisfy it. Generated/pin/bean-file conflicts follow the lander's own policy (`eligible`, `resolve-beans`)
+# and do not stop the replay; the generators are NOT run, so the scratch tree only approximates the lander's final tree.
+git -C "$wt" worktree add -q --detach "$scratch/replay" "$main_sha" || fail 23 "could not create the replay scratch worktree"
+python3 "$policy" own "$scratch/replay" || fail 23 "could not mark the replay scratch worktree"
+gitr=(git -C "$scratch/replay" -c user.name=factory-land -c user.email=factory-land@localhost -c commit.gpgsign=false)
+replay_log="$scratch/replay.log"
+abort_pick() {
+  "${gitr[@]}" cherry-pick --abort >> "$replay_log" 2>&1 || "${gitr[@]}" cherry-pick --quit >> "$replay_log" 2>&1 \
+    || echo "factory-land: warning: could not abort the replay cherry-pick" >&2
+}
+for c in $commits; do
+  before=$("${gitr[@]}" rev-parse HEAD) || fail 23 "cannot read the replay HEAD"
+  if "${gitr[@]}" cherry-pick "$c" >> "$replay_log" 2>&1; then continue; fi
+  conf=$("${gitr[@]}" diff --name-only --diff-filter=U) || { abort_pick; fail 23 "cannot read the conflicted paths of $c"; }
+  subject=$(git -C "$wt" log -1 --format=%s "$c") || fail 28 "git log failed for $c"
+  if [ -z "$conf" ]; then
+    # not a conflict: an empty pick (already on main) is skipped exactly when the lander's can-skip proves it
+    if "${gitr[@]}" rev-parse -q --verify CHERRY_PICK_HEAD >/dev/null && "${gitr[@]}" diff --quiet && "${gitr[@]}" diff --cached --quiet \
+       && python3 "$lib/fleet_batch_atoms.py" can-skip "$scratch/replay" "$c" "$before" >> "$replay_log" 2>&1; then
+      "${gitr[@]}" cherry-pick --skip >> "$replay_log" 2>&1 || { abort_pick; fail 23 "could not skip the already-landed commit ${c:0:9}"; }
+      continue
+    fi
+    abort_pick
+    fail 23 "the replay of ${c:0:9} failed without a content conflict (index lock or worktree trouble); see $replay_log"
+  fi
+  kind=$(python3 "$policy" eligible "$lib" "$scratch/replay" "$main_sha" 2>> "$replay_log") || { abort_pick; fail 23 "the lander's conflict policy could not be read for ${c:0:9} (eligible failed)"; }
+  case "$kind" in
+    "VERDICT generated"|"VERDICT bean") ;;
+    "VERDICT refused") abort_pick; fail 13 "commit ${c:0:9} $subject does not apply onto origin/main (replay conflict in: ${conf//$'\n'/ }); rebase or re-cut the branch" ;;
+    *) abort_pick; fail 23 "the lander's conflict policy gave no verdict for ${c:0:9}" ;;
+  esac
+  python3 "$lib/fleet_batch_generated.py" resolve-beans "$scratch/replay" "$c" "$before" >> "$replay_log" 2>&1 \
+    || { abort_pick; fail 23 "bean-file auto-resolution failed for ${c:0:9}"; }
+  if [ "$kind" = "VERDICT generated" ]; then
+    python3 "$policy" resolve "$lib" "$scratch/replay" "$main_sha" "$before" >> "$replay_log" 2>&1 \
+      || { abort_pick; fail 23 "generated-file resolution failed for ${c:0:9}"; }
+  fi
+  GIT_EDITOR=true "${gitr[@]}" commit -q --allow-empty --no-edit >> "$replay_log" 2>&1 \
+    || { abort_pick; fail 23 "the replay of ${c:0:9} stuck after resolving its generated files"; }
+done
+
+# the bean title is part of the author report: a failing lookup stops BEFORE anything is pushed
+title_json=$(beans show --json "$bean") || fail 28 "could not read the bean $bean (beans show failed); nothing was pushed"
+title=$(python3 -c "import sys,json;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d.get('title',''))" <<<"$title_json") \
+  || fail 28 "could not parse the bean title; nothing was pushed"
+
+# --- push and register ---------------------------------------------------------------------------------------------
+# A re-cut rewrites history, so a plain push of the new tip is rejected as non-fast-forward. Read the remote branch
+# first; when it differs from the tip, push with a lease pinned to exactly that sha, so the push replaces only the
+# state we just saw and never someone else's newer push.
+remote_line=$(git -C "$wt" ls-remote origin "refs/heads/$branch") || fail 24 "git ls-remote origin refs/heads/$branch failed; nothing was pushed, try again"
+remote_tip="${remote_line%%$'\t'*}"
+if [ -n "$remote_tip" ] && [ "$remote_tip" != "$tip" ]; then
+  git -C "$wt" push -q "--force-with-lease=refs/heads/$branch:$remote_tip" origin "$tip:refs/heads/$branch" || fail 25 "git push (lease on $remote_tip) of $branch failed; nothing was copied, try again"
+else
+  git -C "$wt" push -q origin "$tip:refs/heads/$branch" || fail 25 "git push of $branch failed; nothing was copied, try again"
+fi
+
+mkdir "$scratch/out" || fail 28 "could not create $scratch/out"
 printf '# %s report (registering seat codex-coder, filed by the factory conductor)\n\nTip: %s\n\n%s\n\nReviewed by the factory reviewers at this exact tip (receipts in this directory). Details: the team implementation.md.\n' \
-  "$bean" "$tip" "$title" > "$scratch/out/codex-coder-$bean.md"
-scp -q -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes "$scratch/out/codex-coder-$bean.md" "${receipts[@]}" "$box:.local/share/fleet-reports/"
+  "$bean" "$tip" "$title" > "$scratch/out/codex-coder-$bean.md" || fail 28 "could not write the author report"
+scp -q "${ssh_opts[@]}" "$scratch/out/codex-coder-$bean.md" "${receipts[@]}" "$box:.local/share/fleet-reports/" \
+  || fail 26 "scp of the report and receipts to the lander failed; the branch is pushed, try again"
 
 remote="set -e; cd ~/app4; git fetch -q origin main $branch; W=\$HOME/foreman-ready/$short; if [ -d \$W ]; then git worktree remove --force \$W; fi; git worktree add -q -B $branch \$W origin/$branch; for d in '' backend frontend; do if [ -d ~/app4/\$d/node_modules ]; then ln -sfn ~/app4/\$d/node_modules \$W/\$d/node_modules; fi; done; echo marker > \$W/.foreman-marker; cd \$W; if [ \"\$(git rev-parse HEAD)\" != $tip ]; then echo 'factory-land: the lander worktree is not at the tip; push again' >&2; exit 4; fi; export PATH=\$HOME/.nvm/versions/node/v22.23.4/bin:\$HOME/.local/bin:\$W/tools/herdr-fleet/bin:\$PATH FLEET_BUN_BIN=\$HOME/.local/bin/bun FLEET_ID=rex; nohup setsid sg docker -c \"timeout 3200 scripts/fleet-land.sh $bean $branch\" > /tmp/ready-$bean.log 2>&1 < /dev/null & sleep 3; echo started $bean at $tip"
-ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 "$box" "$remote"
+rc=0
+ssh "${ssh_opts[@]}" "$box" "$remote" || rc=$?
+case "$rc" in
+  0) ;;
+  4) exit 4 ;;
+  *) fail 27 "ssh to the lander or its remote start failed (status $rc); the branch is pushed, try again" ;;
+esac

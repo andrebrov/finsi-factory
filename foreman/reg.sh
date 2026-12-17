@@ -2,8 +2,7 @@
 # reg.sh <bean-short-id>: register a reviewed bean on the lander if (and only if) the lander is idle, it composes onto main and both receipts approve its exact tip.
 set -uo pipefail
 b="$1"; cd ~/finsi-os
-case $b in 8328) wt=app4-8328-coder-kilo-paid;; *) wt=app4-$b-coder-agent;; esac
-w=$(ls -d ~/.rex-fleet/worktrees/finsi-os/${wt}* 2>/dev/null | head -1); [ -n "$w" ] || { echo "no worktree for $b"; exit 2; }
+w=$(ls -d ~/.rex-fleet/worktrees/finsi-os/app4-$b-coder-* 2>/dev/null | head -1); [ -n "$w" ] || { echo "no worktree for $b"; exit 2; }
 git fetch -q origin main; tip=$(git -C $w rev-parse HEAD); R=~/.local/share/fleet-reports
 for who in opus sol; do l=$(tail -2 $R/factory-$who-reviewer-review-app4-$b-by-codex-coder.md 2>/dev/null | tr '\n' ' '); case "$l" in *"REVIEWED: $tip VERDICT: APPROVE"*) ;; *) echo "REFUSED: $who has no APPROVE at exact tip ${tip:0:10}"; exit 3;; esac; done
 par=$(git -C $w rev-parse $tip^); conf=$(git -C $w merge-tree --write-tree --name-only --merge-base=$par origin/main $tip 2>&1 | grep -c CONFLICT); echo "tip=${tip:0:10} behind-main=$(git -C $w rev-list --count $tip..origin/main) replay-conflicts(cherry-pick onto main, as the lander does)=$conf"
