@@ -5,8 +5,8 @@ The tests build REAL git repositories (a bare origin, a coder worktree cloned fr
 scp, ssh, node and beans: git passes through but logs every call and can be made to fail per subcommand, so a tool
 failure and a content refusal are told apart by exit code.
 
-Exit codes (app4-c4uj): 0 started; 10 subject, 11 held migration, 12 pin, 13 replay conflict, 14 merge-tree conflict
-(deterministic refusals: the conductor spends the tip); every other value is transient (2, 3, 4, 20-28).
+Exit codes (app4-c4uj): 0 started; 10 subject, 11 held migration, 12 pin, 13 replay conflict, 14 merge-tree conflict, 15 stacked-base refusal,
+16 READY guard refusal (app4-1fdr) (deterministic refusals: the conductor spends the tip); every other value is transient (2, 3, 4, 20-29).
 
 Run: python3 -B -m unittest tools/herdr-fleet/tests/test_factory_land.py
 """
@@ -30,6 +30,9 @@ SNAP_A = 'backend/src/db/templateCatalog.snapshot.json'
 SNAP_B = 'backend/src/db/templateSyncBlueprint.snapshot.json'
 MANIFEST = {'version': 1, 'groups': [{'id': 'catalog-snapshots', 'outputs': [SNAP_A, SNAP_B], 'cwd': '.',
                                       'commands': [['true']], 'timeout_seconds': 60}]}
+
+sys.path.insert(0, str(REAL_LIB))
+import factory_land_policy as flp  # noqa: E402
 
 
 def shim(directory, name, body):
@@ -59,7 +62,8 @@ class Template:
         shutil.copytree(REAL_LIB, seed / 'tools/herdr-fleet/lib', ignore=shutil.ignore_patterns('__pycache__'))
         (seed / 'tools/herdr-fleet/generated-artifacts.json').write_text(json.dumps(MANIFEST))
         (seed / 'scripts/git-hooks').mkdir(parents=True)
-        for name in ('prepush-bun-contract-layout.json', 'prepush-bun-contract-storage.mjs'):
+        for name in ('prepush-bun-contract-layout.json', 'prepush-bun-contract-storage.mjs',
+                     'beans-seat-guard.mjs', 'beans-lead-guard.mjs', 'check-warehouse-port-diff.mjs'):
             shutil.copy(REAL_ROOT / 'scripts/git-hooks' / name, seed / 'scripts/git-hooks' / name)
         (seed / 'backend/src/db/migrations').mkdir(parents=True)
         (seed / 'backend/src/db/migrations/001_base.sql').write_text('select 1;\n')
@@ -115,19 +119,45 @@ done
 if [ "$sub" = "${{MOVE_HEAD_ON:-none}}" ]; then {REAL_GIT} -C "$MOVE_HEAD_WT" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "moved after admission"; fi
 if [ "$sub" = worktree ] && [ -n "${{FAIL_REPLAY_WORKTREE:-}}" ] && [[ "$*" == *"/replay"* ]]; then exit 128; fi
 exec {REAL_GIT} "$@"''')
-        shim(self.bin, 'beans', 'echo \'[{"title": "Warehouse residual: something"}]\'')
+        shim(self.bin, 'beans', f'echo "beans $*" >> {self.log}\necho \'[{{"title": "Warehouse residual: something"}}]\'')
         shim(self.bin, 'scp', f'echo "scp $*" >> {self.log}\nexit "${{SCP_RC:-0}}"')
+        # The lander's ~/.config/rex-fleet/env for the roster read: ssh below RUNS the remote command it is given, with real
+        # sed, under this home, so a command that is mis-quoted, split or prints the wrong thing fails here as it would there.
+        self.lander_home = root / 'lander-home'
+        self.lander_env('FLEET_ROSTER="factory-opus-reviewer:claude factory-sol-reviewer:codex"\n')
+        self.roster_argv = root / 'roster-argv.txt'
         shim(self.bin, 'ssh', f'''echo "ssh $*" >> {self.log}
 case "$*" in
   *held-migrations*) if [ "${{HELD_RC:-0}}" != 0 ]; then exit "$HELD_RC"; fi; cat {self.held}; exit 0;;
 esac
+if [[ "$*" == *FLEET_ROSTER* ]]; then
+  # ssh's own argument grammar: options -i/-o take one value, then the host, then the words that form the remote command
+  for a in "$@"; do printf '%s\\n' "$a" >> {self.roster_argv}; done
+  while [ $# -gt 0 ]; do case "$1" in -i|-o) shift 2;; -*) echo "ssh: unknown option $1" >&2; exit 255;; *) break;; esac; done
+  [[ "${{1:-}}" =~ ^[a-z]+@[0-9.]+$ ]] || {{ echo "ssh: could not resolve hostname ${{1:-}}" >&2; exit 255; }}
+  shift
+  if [ "${{ROSTER_RC:-0}}" != 0 ]; then exit "$ROSTER_RC"; fi
+  HOME={self.lander_home} exec /bin/bash -c "$*"
+fi
 exit "${{SSH_RC:-0}}"''')
-        shim(self.bin, 'node', f'echo "node cwd=$(pwd -P) head=$(git rev-parse HEAD) args=$*" >> {self.log}\nexit "${{NODE_RC:-0}}"')
+        # REAL_GUARDS=1 runs the archived guard scripts (*.mjs) with the real node; the pin-check wrapper (-e) stays shimmed.
+        # The shim's lead guard prints the line the real one prints on success (factory-land refuses a silent exit 0 from it).
+        shim(self.bin, 'node', f'''if [ -n "${{REAL_GUARDS:-}}" ] && [[ "${{1:-}}" == *.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+echo "node cwd=$(pwd -P) head=$(git rev-parse HEAD) args=$*" >> {self.log}
+if [[ "${{1:-}}" == *beans-lead-guard.mjs ]]; then echo "[bean-lead] checked=0 errors=0"; fi
+exit "${{NODE_RC:-0}}"''')
         shim(self.bin, 'python3', f'''echo "python3 $*" >> {self.log}
 if [ -n "${{FAIL_PY:-}}" ] && [[ "$*" == *"$FAIL_PY"* ]]; then exit 1; fi
+if [ -n "${{CRASH_PY:-}}" ] && [[ "$*" == *"$CRASH_PY"* ]]; then echo policy-stack-boom >&2; exit 1; fi
+if [ -n "${{ECHO_PY:-}}" ] && [[ "$*" == *"$ECHO_PY"* ]]; then echo "${{ECHO_PY_OUT:-}}"; exit 0; fi
 exec {sys.executable} "$@"''')
 
     # --- builders ---
+    def lander_env(self, text):
+        path = self.lander_home / '.config/rex-fleet/env'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
     def commit(self, files, message, cwd=None):
         cwd = cwd or self.wt
         for name, text in files.items():
@@ -162,10 +192,11 @@ exec {sys.executable} "$@"''')
         self.receipt('opus')
 
     def run_land(self, bean=BEAN, *args, **env_extra):
+        cwd = env_extra.pop('cwd', None)
         env = dict(os.environ, PATH=f'{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin', FACTORY_REPORTS=str(self.reports),
                    FACTORY_WORKTREES=str(self.worktrees), HOME=self.tmp.name, TMPDIR=str(self.scratch_tmp))
         env.update({k: str(v) for k, v in env_extra.items()})
-        return subprocess.run(['bash', str(SCRIPT), bean, *args], capture_output=True, text=True, env=env)
+        return subprocess.run(['bash', str(SCRIPT), bean, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def calls(self):
         return self.log.read_text() if self.log.exists() else ''
@@ -179,6 +210,15 @@ exec {sys.executable} "$@"''')
     def assertScratchGone(self):
         self.assertEqual(list(self.scratch_tmp.iterdir()), [], 'a scratch directory was left behind')
         self.assertEqual(len(git(self.wt, 'worktree', 'list').splitlines()), 1, 'a scratch worktree is still registered')
+
+
+class CriticalReceipts(LandBase):
+    """These classes commit migrations or tools/herdr-fleet files: critical beans, which need Sol beside Opus (app4-qpbi)."""
+
+    def receipt(self, who='opus', tip=None, verdict='APPROVE'):
+        super().receipt(who, tip, verdict)
+        if who == 'opus':
+            super().receipt('sol', tip, verdict)
 
 
 class Land(LandBase):
@@ -259,7 +299,7 @@ class TransientExitCodes(LandBase):
         self.own()
         r = self.run_land(**env)
         self.assertEqual(r.returncode, expected, r.stderr)
-        self.assertNotIn(r.returncode, (10, 11, 12, 13, 14) if expected >= 20 else ())
+        self.assertNotIn(r.returncode, (10, 11, 12, 13, 14, 15) if expected >= 20 else ())
         return r
 
     def test_a_failing_fetch_is_20(self):
@@ -309,7 +349,7 @@ class RawStatusNeverEscapes(LandBase):
     and a verdict only counts when the helper says so explicitly."""
 
     def test_a_failing_tool_maps_to_its_family_code_never_its_own_status(self):
-        for tool, expected in (('tail', 28), ('cat', 28), ('mktemp', 28), ('grep', 28), ('tar', 23)):
+        for tool, expected in (('cat', 28), ('mktemp', 28), ('grep', 28), ('tar', 23)):
             with self.subTest(tool=tool):
                 self.log.unlink(missing_ok=True)
                 self.own()
@@ -359,6 +399,233 @@ class RawStatusNeverEscapes(LandBase):
         self.assertEqual(r.returncode, 23, r.stderr)
 
 
+
+class ReviewerTable(LandBase):
+    """Which receipts admit a tip (app4-qpbi): the scratch-run table of main's lander gate, one test per row, end to end.
+    The roster read goes through an ssh fake that RUNS the remote command with real sed against a lander env file."""
+    ORDINARY = {'feature.ts': 'export const a = 1;\n'}
+    CRITICAL = {'backend/src/middleware/auth.ts': 'export const auth = 1;\n'}   # auth_or_tenant: a path the lander calls risky
+    CARBON_ROSTERED = 'export FLEET_ROSTER="factory-opus-reviewer:claude factory-sol-reviewer:codex factory-carbon-reviewer:agy"\n'
+
+    def setup_row(self, critical, approvals, rostered):
+        self.commit(self.CRITICAL if critical else self.ORDINARY, f'feat({BEAN}): the change')
+        for who in approvals:
+            self.receipt(who)
+        if rostered:
+            self.lander_env(self.CARBON_ROSTERED)
+
+    def roster_reads(self):
+        return [l for l in self.calls().splitlines() if l.startswith('ssh ') and 'FLEET_ROSTER' in l]
+
+    def copied(self):
+        lines = [l for l in self.calls().splitlines() if l.startswith('scp ')]
+        return lines[0] if lines else ''
+
+    def assertAdmitted(self, r, receipts=(), not_copied=()):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        scp = self.copied()
+        for who in receipts:
+            self.assertIn(f'factory-{who}-reviewer-review-{BEAN}-by-codex-coder.md', scp)
+        for who in not_copied:
+            self.assertNotIn(f'factory-{who}-reviewer-review-{BEAN}-by-codex-coder.md', scp)
+
+    def assertRefused(self, r):
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_row_1_ordinary_opus_carbon_rostered_admit(self):
+        self.setup_row(False, ['opus'], True)
+        self.assertAdmitted(self.run_land(), ['opus'])
+
+    def test_row_2_ordinary_carbon_carbon_rostered_admit(self):
+        self.setup_row(False, ['carbon'], True)
+        self.assertAdmitted(self.run_land(), ['carbon'])
+        self.assertEqual(len(self.roster_reads()), 1)
+
+    def test_row_3_ordinary_sol_refuse(self):
+        self.setup_row(False, ['sol'], True)
+        self.assertRefused(self.run_land())
+
+    def test_row_4_critical_opus_sol_admit(self):
+        self.setup_row(True, ['opus', 'sol'], True)
+        self.assertAdmitted(self.run_land(), ['opus', 'sol'])
+
+    def test_row_5_critical_opus_carbon_admit(self):
+        self.setup_row(True, ['opus', 'carbon'], True)
+        self.assertAdmitted(self.run_land(), ['opus', 'carbon'])
+
+    def test_row_6_critical_sol_carbon_refuse(self):
+        self.setup_row(True, ['sol', 'carbon'], True)
+        self.assertRefused(self.run_land())
+
+    def test_row_7_critical_carbon_refuse(self):
+        self.setup_row(True, ['carbon'], True)
+        self.assertRefused(self.run_land())
+
+    def test_row_8_critical_sol_refuse(self):
+        self.setup_row(True, ['sol'], True)
+        self.assertRefused(self.run_land())
+
+    def test_row_9_ordinary_carbon_not_rostered_refuse(self):
+        self.setup_row(False, ['carbon'], False)
+        r = self.run_land()
+        self.assertRefused(r)
+        self.assertEqual(len(self.roster_reads()), 1)
+
+    def test_row_10_critical_opus_carbon_not_rostered_admit(self):
+        self.setup_row(True, ['opus', 'carbon'], False)
+        self.assertAdmitted(self.run_land(), ['opus', 'carbon'])
+
+    def test_row_11_critical_sol_carbon_not_rostered_refuse(self):
+        self.setup_row(True, ['sol', 'carbon'], False)
+        self.assertRefused(self.run_land())
+
+    def test_a_migration_is_critical_end_to_end_too(self):
+        self.commit({'backend/src/db/migrations/950_widget.sql': 'select 2;\n'}, f'feat({BEAN}): add the widget table')
+        self.held.write_text('950_widget.sql\n')
+        self.receipt('opus')
+        self.assertRefused(self.run_land())
+        self.receipt('sol')
+        self.assertAdmitted(self.run_land(), ['opus', 'sol'])
+
+    # --- the light seat ---
+    def test_a_light_only_simple_bean_is_admitted_and_its_receipt_is_copied(self):
+        self.setup_row(False, ['light'], False)
+        self.assertAdmitted(self.run_land(), ['light'])
+        self.assertEqual(self.roster_reads(), [])
+
+    def test_a_light_only_critical_bean_is_refused_and_nothing_starts(self):
+        self.setup_row(True, ['light'], False)
+        r = self.run_land()
+        self.assertRefused(r)
+        self.assertIn('critical bean (auth_or_tenant)', r.stderr)
+
+    def test_the_light_receipt_is_not_copied_beside_opus_and_sol_on_a_critical_bean(self):
+        self.setup_row(True, ['opus', 'sol', 'light'], False)
+        self.assertAdmitted(self.run_land(), ['opus', 'sol'], not_copied=['light'])
+
+    def test_a_stale_sol_receipt_beside_opus_on_a_simple_bean_counts_for_nothing_and_is_not_copied(self):
+        self.setup_row(False, ['opus'], False)
+        self.receipt('sol', tip='d' * 40)
+        self.assertAdmitted(self.run_land(), ['opus'], not_copied=['sol'])
+
+    def test_a_light_changes_beside_opus_refuses_and_names_the_reviewer(self):
+        self.setup_row(False, ['opus'], False)
+        self.receipt('light', verdict='CHANGES')
+        r = self.run_land()
+        self.assertRefused(r)
+        self.assertIn('light', r.stderr)
+        self.assertIn('CHANGES', r.stderr)
+
+    def test_a_stale_only_receipt_says_restamp(self):
+        self.setup_row(False, [], False)
+        self.receipt('opus', tip='d' * 40)
+        r = self.run_land()
+        self.assertRefused(r)
+        self.assertIn('restamp', r.stderr)
+
+    def test_a_footer_followed_by_blank_lines_is_accepted(self):
+        self.setup_row(False, [], False)
+        (self.reports / f'factory-opus-reviewer-review-{BEAN}-by-codex-coder.md').write_text(
+            f'summary\n\nREVIEWED: {self.tip}\nVERDICT: APPROVE\n\n\n')
+        self.assertAdmitted(self.run_land(), ['opus'])
+
+    def test_an_empty_receipt_is_a_refusal_not_a_tool_failure(self):
+        self.setup_row(False, [], False)
+        (self.reports / f'factory-opus-reviewer-review-{BEAN}-by-codex-coder.md').write_text('')
+        self.assertRefused(self.run_land())
+
+    # --- failures: transient (28), never a refusal that spends a tip, never a push ---
+    def test_a_failing_admission_helper_is_28_and_nothing_is_pushed(self):
+        self.setup_row(False, ['opus'], False)
+        r = self.run_land(FAIL_PY='factory_land_policy.py admit')
+        self.assertEqual(r.returncode, 28, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_an_unreadable_roster_is_28_and_nothing_is_pushed(self):
+        self.setup_row(False, ['carbon'], True)
+        r = self.run_land(ROSTER_RC=7)
+        self.assertEqual(r.returncode, 28, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_missing_roster_file_is_28_not_no(self):
+        self.setup_row(False, ['carbon'], False)
+        (self.lander_home / '.config/rex-fleet/env').unlink()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 28, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_an_unreadable_bean_that_blocks_admission_is_28_not_a_refusal(self):
+        self.setup_row(False, ['opus'], False)
+        shim(self.bin, 'beans', 'exit 11')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 28, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_an_unreadable_bean_does_not_block_a_bean_that_opus_and_sol_already_admit(self):
+        self.setup_row(True, ['opus', 'sol'], False)
+        shim(self.bin, 'beans', 'exit 11')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 28, r.stderr)   # admitted, then the author report's own bean read fails before any push
+        self.assertNothingStarted(r)
+        self.assertNotIn('no sufficient', r.stderr)
+
+    def test_admission_runs_once_and_before_the_subject_check_and_the_archive(self):
+        self.setup_row(False, ['opus'], False)
+        self.assertEqual(self.run_land().returncode, 0)
+        calls = self.calls()
+        self.assertEqual(calls.count('factory_land_policy.py admit'), 1)
+        self.assertNotIn('factory_land_policy.py criticality', calls)   # the decision's own single criticality call
+        self.assertLess(calls.index('factory_land_policy.py admit'), calls.index('archive origin/main'))
+
+    def test_a_refused_tip_runs_no_later_check_and_spends_no_exit_code_from_10_to_15(self):
+        self.commit({'a.ts': '1\n'}, 'fix: unrelated work')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn('archive origin/main', self.calls())
+
+    # --- the roster command ---
+    def test_the_roster_command_reaches_ssh_as_one_remote_command_string(self):
+        self.setup_row(False, ['carbon'], True)
+        self.assertEqual(self.run_land().returncode, 0)
+        words = self.roster_argv.read_text().splitlines()
+        self.assertEqual(words[-1], flp.ROSTER_REMOTE_COMMAND)
+        self.assertEqual(words[-2], 'lander@91.99.42.179')
+        self.assertNotIn('"', ''.join(words[:-1]))   # no literal quote characters ride along in an option
+
+    def test_the_script_carries_the_same_roster_command_as_the_python_constant(self):
+        self.assertIn(f'"{flp.ROSTER_REMOTE_COMMAND}"', SCRIPT.read_text())
+
+    def test_the_roster_command_prints_the_line_it_matches_and_the_parser_reads_that(self):
+        self.lander_env('# FLEET_ROSTER="factory-carbon-reviewer:agy" a comment\nFLEET_ROSTER="factory-opus-reviewer:claude"\nOTHER=1\n')
+        done = subprocess.run(['/bin/bash', '-c', flp.ROSTER_REMOTE_COMMAND], capture_output=True, text=True, env={'HOME': str(self.lander_home), 'PATH': '/usr/bin:/bin'})
+        self.assertEqual(done.stdout, 'FLEET_ROSTER="factory-opus-reviewer:claude"\n')
+        self.assertFalse(flp.carbon_rostered_from(done.stdout))
+        self.lander_env('export FLEET_ROSTER="factory-opus-reviewer:claude factory-carbon-reviewer:agy"\n')
+        done = subprocess.run(['/bin/bash', '-c', flp.ROSTER_REMOTE_COMMAND], capture_output=True, text=True, env={'HOME': str(self.lander_home), 'PATH': '/usr/bin:/bin'})
+        self.assertTrue(flp.carbon_rostered_from(done.stdout))
+
+    def test_a_seat_that_only_contains_the_name_is_not_rostered(self):
+        self.assertFalse(flp.carbon_rostered_from('FLEET_ROSTER="factory-carbon-reviewer-x:agy"\n'))
+        self.assertFalse(flp.carbon_rostered_from(''))
+        with self.assertRaises(ValueError):
+            flp.carbon_rostered_from('FLEET_ROSTER="factory-carbon-reviewer:agy\n')
+
+    def test_the_admit_cli_prints_admit_and_receipt_lines_or_one_refuse_line(self):
+        self.setup_row(False, ['opus', 'light'], False)
+        argv = [sys.executable, '-B', str(REAL_LIB / 'factory_land_policy.py'), 'admit', str(self.reports), str(self.wt), self.tip, BEAN, str(REAL_ROOT), '--', 'false']
+        env = dict(os.environ, PATH=f'{self.bin}:/usr/bin:/bin')
+        done = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual(lines[0], 'ADMIT')
+        self.assertEqual(sorted(lines[1:]), sorted(f'RECEIPT {self.reports}/factory-{w}-reviewer-review-{BEAN}-by-codex-coder.md' for w in ('opus', 'light')))
+        (self.reports / f'factory-opus-reviewer-review-{BEAN}-by-codex-coder.md').unlink()
+        (self.reports / f'factory-light-reviewer-review-{BEAN}-by-codex-coder.md').unlink()
+        done = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual((done.returncode, len(done.stdout.splitlines())), (0, 1))
+        self.assertTrue(done.stdout.startswith('REFUSE '))
+
 class PushesTheAdmittedSha(LandBase):
     def test_a_head_that_moves_after_admission_is_never_published(self):
         self.own()
@@ -398,7 +665,7 @@ class Subject(LandBase):
         self.assertEqual(r.returncode, 10, r.stderr)
         self.assertIn(f'{bad[:9]} fix: unrelated work', r.stderr)
         self.assertNothingStarted(r)
-        self.assertNotIn('ssh', self.calls())
+        self.assertNotIn('\nssh ', '\n' + self.calls())   # no ssh COMMAND ran (the policy line names the roster command)
         self.assertScratchGone()
 
     def test_a_body_trailer_does_not_count_second_gbx7_refusal(self):
@@ -450,7 +717,7 @@ class Subject(LandBase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
-class HeldMigrations(LandBase):
+class HeldMigrations(CriticalReceipts):
     MIG = 'backend/src/db/migrations/950_widget.sql'
 
     def own_migration(self):
@@ -488,7 +755,7 @@ class HeldMigrations(LandBase):
         self.assertNotIn('held-migrations', self.calls())
 
 
-class MigrationInventory(LandBase):
+class MigrationInventory(CriticalReceipts):
     """D2 uses the lander's own inventory(tip) - inventory(origin/main): top-level NNN_name.sql files only, judged on the tip's tree."""
 
     def test_a_test_file_under_migrations_is_not_a_migration(self):
@@ -570,6 +837,209 @@ class PinCheck(LandBase):
         self.assertEqual(self.run_land().returncode, 0)
         node_line = [l for l in self.calls().splitlines() if l.startswith('node cwd=')][0]
         self.assertIn('--input-type=module', node_line)
+
+
+class ReadyGuards(CriticalReceipts):
+    """D5 (app4-1fdr): the lander's READY guards, from origin/main, before anything is pushed."""
+    CRASH = 'node:internal/modules/cjs/loader:1228\n  throw err;\n  ^\nError: Cannot find module\n    at Module._resolveFilename (node:internal/x:1:1)\nNode.js v22.23.4'
+
+    def guard_node(self, seat=(0, ''), lead=(0, '[bean-lead] checked=1 errors=0'), port=(0, '')):
+        def arm(pattern, spec):
+            rc, out = spec
+            return f'  {pattern}) printf "%b\\n" {json.dumps(out)}; exit {rc};;\n' if out else f'  {pattern}) exit {rc};;\n'
+        shim(self.bin, 'node', f'echo "node cwd=$(pwd -P) args=$*" >> {self.log}\ncase "${{1:-}}" in\n'
+             + arm('*beans-seat-guard.mjs', seat) + arm('*beans-lead-guard.mjs', lead) + arm('*check-warehouse-port-diff.mjs', port)
+             + 'esac\nexit "${NODE_RC:-0}"')
+
+    def real(self, **kw):
+        return self.run_land(REAL_GUARDS=1, REAL_NODE=shutil.which('node'), **kw)
+
+    def refused(self, **guards):
+        self.own()
+        self.guard_node(**guards)
+        r = self.run_land()
+        self.assertNothingStarted(r)
+        return r
+
+    SEAT_NO = (1, '[pre-push] bean guard: a seat may not delete an unmerged bean\n[pre-push] push refused')
+    LEAD_NO = (1, '[bean-lead] .beans/x.md:3: lead_without_production_action: open LEAD item\n[bean-lead] checked=1 errors=1')
+    PORT_NO = (1, '[pre-push] warehouse adoption allowlist grew against abc')
+
+    def test_the_seat_guard_refusal_is_16_and_names_the_guard(self):
+        r = self.refused(seat=self.SEAT_NO)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('beans-seat-guard', r.stderr)
+        self.assertIn('a seat may not delete an unmerged bean', r.stderr)
+
+    def test_the_lead_guard_refusal_is_16(self):
+        r = self.refused(lead=self.LEAD_NO)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('beans-lead-guard', r.stderr)
+
+    def test_the_port_diff_refusal_exit_1_is_16(self):
+        r = self.refused(port=self.PORT_NO)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('check-warehouse-port-diff', r.stderr)
+
+    def test_two_refusing_guards_are_both_listed_at_once(self):
+        r = self.refused(seat=self.SEAT_NO, port=self.PORT_NO)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('beans-seat-guard', r.stderr)
+        self.assertIn('check-warehouse-port-diff', r.stderr)
+
+    def test_a_guard_exit_2_or_127_is_29_never_a_refusal(self):
+        for rc in (2, 127):
+            with self.subTest(rc=rc):
+                self.log.unlink(missing_ok=True)
+                r = self.refused(lead=(rc, '[bean-lead] usage'))
+                self.assertEqual(r.returncode, 29, r.stderr)
+
+    def test_a_node_crash_with_exit_1_is_29_by_its_diagnostic(self):
+        r = self.refused(seat=(1, self.CRASH))
+        self.assertEqual(r.returncode, 29, r.stderr)
+
+    def test_exit_1_with_the_marker_but_a_node_crash_signature_is_29(self):
+        # a stack trace that happens to carry the marker text (a path or message) is still a crash, not a refusal
+        r = self.refused(seat=(1, '[pre-push] while loading\n' + self.CRASH))
+        self.assertEqual(r.returncode, 29, r.stderr)
+
+    def test_exit_1_without_the_guards_own_marker_is_29(self):
+        r = self.refused(port=(1, 'something unrelated failed'))
+        self.assertEqual(r.returncode, 29, r.stderr)
+
+    def test_a_silent_exit_0_from_the_lead_guard_is_29(self):
+        r = self.refused(lead=(0, ''))
+        self.assertEqual(r.returncode, 29, r.stderr)
+
+    def test_a_refusal_beside_a_crash_is_29_and_still_prints_the_refusal(self):
+        r = self.refused(seat=self.SEAT_NO, port=(1, self.CRASH))
+        self.assertEqual(r.returncode, 29, r.stderr)
+        self.assertIn('a seat may not delete an unmerged bean', r.stderr)
+
+    def test_a_refusal_beside_passing_guards_is_16(self):
+        r = self.refused(seat=self.SEAT_NO)
+        self.assertEqual(r.returncode, 16, r.stderr)
+
+    def test_the_seat_guard_runs_once_per_unlanded_commit(self):
+        self.own()
+        self.own()
+        self.guard_node()
+        self.assertEqual(self.run_land().returncode, 0)
+        self.assertEqual(sum('beans-seat-guard.mjs' in l for l in self.calls().splitlines()), 2)
+
+    def test_a_missing_guard_script_is_29(self):
+        self.own()
+        other = self.root / 'other'
+        subprocess.run([REAL_GIT, 'clone', '-q', str(self.origin), str(other)], check=True, capture_output=True)
+        git(other, 'rm', '-q', 'scripts/git-hooks/beans-lead-guard.mjs')
+        git(other, 'commit', '-q', '-m', 'chore: drop guard')
+        git(other, 'push', '-q', 'origin', 'HEAD:main')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 29, r.stderr)
+        self.assertIn('beans-lead-guard.mjs', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_missing_git_hooks_directory_is_29_with_its_own_message_not_the_helper_archive_23(self):
+        self.own()
+        other = self.root / 'other'
+        subprocess.run([REAL_GIT, 'clone', '-q', str(self.origin), str(other)], check=True, capture_output=True)
+        git(other, 'rm', '-rq', 'scripts/git-hooks')
+        git(other, 'commit', '-q', '-m', 'chore: drop hooks')
+        git(other, 'push', '-q', 'origin', 'HEAD:main')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 29, r.stderr)
+        self.assertIn('scripts/git-hooks', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_missing_node_still_exits_22_before_the_guards(self):
+        self.own()
+        (self.bin / 'node').unlink()
+        self.assertEqual(self.run_land().returncode, 22)
+
+    def test_a_clean_tip_passes_the_guards_and_starts(self):
+        self.own()
+        self.guard_node()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('fleet-land.sh', self.calls())
+
+    def test_the_guards_run_after_the_pin_check_and_before_the_push(self):
+        self.own()
+        self.guard_node()
+        self.assertEqual(self.run_land().returncode, 0)
+        lines = self.calls().splitlines()
+        pin = next(i for i, l in enumerate(lines) if '--input-type=module' in l)
+        guard = next(i for i, l in enumerate(lines) if 'beans-seat-guard.mjs' in l)
+        push = next(i for i, l in enumerate(lines) if ' push ' in l)
+        self.assertLess(pin, guard)
+        self.assertLess(guard, push)
+
+    # --- the REAL archived guard scripts, real node ---
+    def delete_bean(self):
+        git(self.wt, 'rm', '-q', f'.beans/{BEAN}--x.md')
+        git(self.wt, 'commit', '-q', '-m', f'feat({BEAN}): drop the bean')
+        self.receipt('opus')
+
+    def test_real_seat_guard_refuses_a_bean_deletion_under_a_symlinked_scratch_dir(self):
+        # macOS /var -> /private/var: the guard's own entry-point gate compares argv[1] with the real path
+        self.delete_bean()
+        link = self.root / 'tmplink'
+        link.symlink_to(self.scratch_tmp, target_is_directory=True)
+        r = self.real(TMPDIR=link)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('a seat may not delete an unmerged bean', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_branch_that_neuters_its_own_seat_guard_is_still_refused_by_mains_copy(self):
+        self.commit({'scripts/git-hooks/beans-seat-guard.mjs': 'process.exit(0);\n'}, f'feat({BEAN}): neuter')
+        self.delete_bean()
+        r = self.real()
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('a seat may not delete an unmerged bean', r.stderr)
+
+    def test_real_lead_guard_refuses_an_open_lead_item_naming_no_production_action(self):
+        # the qi8p refusal
+        self.commit({f'.beans/{BEAN}--x.md': '---\nstatus: in-progress\n---\n- [ ] LEAD: have a look at the thing\n'}, f'feat({BEAN}): lead item')
+        self.receipt('opus')
+        r = self.real()
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('lead_without_production_action', r.stderr)
+        self.assertIn('beans-lead-guard', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_real_lead_guard_passes_an_open_lead_item_that_names_a_production_action(self):
+        self.commit({f'.beans/{BEAN}--x.md': '---\nstatus: in-progress\n---\n- [ ] LEAD: deploy the thing to production\n'}, f'feat({BEAN}): lead item')
+        self.receipt('opus')
+        r = self.real()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_real_guards_refuse_a_bean_carrying_anothers_stale_completed_file(self):
+        # the c4uj/j19o refusal: a stale checkout reopens a completed bean the branch is not about
+        self.main_commit({'.beans/app4-bbbb--y.md': '---\nstatus: completed\n---\ndone\n'})
+        git(self.wt, 'pull', '-q', '--no-rebase', 'origin', 'main')
+        self.commit({'.beans/app4-bbbb--y.md': '---\nstatus: todo\n---\ndone\n'}, f'feat({BEAN}): stale copy')
+        self.receipt('opus')
+        r = self.real()
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('beans-seat-guard', r.stderr)
+        self.assertIn('beans-lead-guard', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_real_port_diff_refuses_an_allowlist_growth_from_outside_a_git_repository(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        self.own({'backend/src/db/warehouse/adoption-allowlist/x.json': '{}\n'})
+        r = self.real(cwd=elsewhere)
+        self.assertEqual(r.returncode, 16, r.stderr)
+        self.assertIn('warehouse adoption allowlist grew', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_clean_tip_passes_the_real_guards_from_outside_a_git_repository(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        self.own()
+        r = self.real(cwd=elsewhere)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class MergeTree(LandBase):
@@ -692,6 +1162,137 @@ class Replay(LandBase):
         self.assertNotIn(str(REAL_LIB), unlanded[0])
         self.assertNotIn(str(self.wt / 'tools'), unlanded[0])
         self.assertIn('/main/tools/herdr-fleet/lib/fleet_batch_atoms.py', unlanded[0])
+
+
+class StackedBase(CriticalReceipts):
+    """Unit D: factory-land refuses exit 15 when an unlanded tooling commit names a different bean."""
+
+    def make_entries(self, commits):
+        """Build (sha, subject, [paths]) entries from commit SHAs in the worktree."""
+        entries = []
+        for c in commits:
+            subject = git(self.wt, 'log', '-1', '--format=%s', c)
+            paths = git(self.wt, 'show', '--name-only', '--format=', c).splitlines()
+            entries.append((c, subject, paths))
+        return entries
+
+    def test_stacked_commits_refuses_foreign_bean_tooling_commit(self):
+        sha = self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): unrelated bean')
+        entries = self.make_entries([sha])
+        verdict, offenders = flp.stacked_commits('app4-aaaa', entries)
+        self.assertEqual(verdict, 'refused')
+        self.assertEqual(len(offenders), 1)
+
+    def test_stacked_commits_admits_own_bean_tooling_commit(self):
+        sha = self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, f'feat({BEAN}): our change')
+        entries = self.make_entries([sha])
+        verdict, offenders = flp.stacked_commits(BEAN, entries)
+        self.assertEqual(verdict, 'admitted')
+        self.assertEqual(offenders, [])
+
+    def test_stacked_commits_admits_own_bean_mentioning_another_bean(self):
+        sha = self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, f'fix({BEAN}): follow up on app4-j19o')
+        entries = self.make_entries([sha])
+        verdict, offenders = flp.stacked_commits(BEAN, entries)
+        self.assertEqual(verdict, 'admitted')
+        self.assertEqual(offenders, [])
+
+    def test_stacked_commits_admits_non_tooling_foreign_bean_commit(self):
+        sha = self.commit({'app.ts': '1\n'}, 'fix(app4-zzzz): unrelated bean')
+        entries = self.make_entries([sha])
+        verdict, offenders = flp.stacked_commits(BEAN, entries)
+        self.assertEqual(verdict, 'admitted')
+        self.assertEqual(offenders, [])
+
+    def test_stacked_commits_empty_is_admitted(self):
+        verdict, offenders = flp.stacked_commits(BEAN, [])
+        self.assertEqual(verdict, 'admitted')
+        self.assertEqual(offenders, [])
+
+    def test_stack_policy_subcommand_admitted(self):
+        sha = self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, f'feat({BEAN}): ours')
+        self.receipt()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stack_policy_subcommand_refused(self):
+        sha = self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): foreign')
+        self.receipt()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 15, r.stderr)
+        self.assertIn('stacked on unlanded factory commit(s)', r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_stack_policy_with_zero_commit_args_prints_admitted(self):
+        r = subprocess.run([sys.executable, str(REAL_LIB / 'factory_land_policy.py'), 'stack', BEAN, str(self.wt)],
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, 'VERDICT admitted\n'))
+
+    def test_a_bean_named_tooling_commit_that_mentions_another_bean_is_admitted_by_land(self):
+        self.own({'tools/herdr-fleet/lib/x.py': '1\n'}, f'fix({BEAN}): follow up on app4-j19o')
+        r = self.run_land()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_policy_crash_prints_the_policy_diagnostic(self):
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): foreign')
+        self.receipt()
+        r = self.run_land(CRASH_PY='factory_land_policy.py stack')
+        self.assertEqual(r.returncode, 23, r.stderr)
+        self.assertIn('policy-stack-boom', r.stderr)
+
+    def test_a_policy_verdict_over_the_pipe_buffer_is_still_read(self):
+        # more than 64 KiB of output after the verdict line must not trip pipefail (exit 28)
+        self.own({'tools/herdr-fleet/lib/x.py': '1\n'})
+        r = self.run_land(ECHO_PY='factory_land_policy.py stack', ECHO_PY_OUT='VERDICT admitted\n' + 'x' * 200000)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_unexpected_policy_output_is_exit_23_not_15_and_not_admitted(self):
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): foreign')
+        self.receipt()
+        r = self.run_land(ECHO_PY='factory_land_policy.py stack', ECHO_PY_OUT='something else')
+        self.assertEqual(r.returncode, 23, r.stderr)
+        self.assertNothingStarted(r)
+
+    def test_a_foreign_commit_already_on_main_is_not_refused_15(self):
+        # the same patch is already on origin/main under another sha (git cherry '-'): it is not in the unlanded set,
+        # so D0 never judges it. Without the main commit the identical wt commit is refused 15 (the must-fire test).
+        self.main_commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): landed elsewhere')
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): landed under another sha')
+        self.commit({'mine.ts': '1\n'}, f'feat({BEAN}): mine')
+        self.receipt()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('stacked on unlanded', r.stderr)
+
+    def test_a_foreign_commit_outside_tools_herdr_fleet_is_not_15(self):
+        # foreign commit NOT under tools/herdr-fleet/: D0 skips it, D1 sees own bean subject and exits 10
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, f'feat({BEAN}): our tooling')
+        self.commit({'backend/src/app.ts': '1\n'}, 'fix(app4-zzzz): foreign product change')
+        self.receipt()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 10, r.stderr)
+        self.assertNotIn('stacked on unlanded', r.stderr)
+
+    def test_a_merge_commit_is_ignored(self):
+        # merge brings in own-bean tooling content on a side branch; D0 admits it, no foreign bean offender
+        base = self.tip
+        branch = git(self.wt, 'rev-parse', '--abbrev-ref', 'HEAD')
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, f'feat({BEAN}): side')
+        git(self.wt, 'checkout', '-q', '-b', 'second', base)
+        self.commit({'tools/herdr-fleet/lib/y.py': '1\n'}, f'feat({BEAN}): other side')
+        git(self.wt, 'checkout', '-q', branch)
+        git(self.wt, 'merge', '-q', '--no-ff', '-m', 'Merge app4-zzzz into the work branch', 'second')
+        self.receipt()
+        r = self.run_land()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('stacked on unlanded', r.stderr)
+
+    def test_a_policy_helper_crash_is_exit_23_not_15(self):
+        self.commit({'tools/herdr-fleet/lib/x.py': '1\n'}, 'fix(app4-zzzz): foreign')
+        self.receipt()
+        r = self.run_land(FAIL_PY='factory_land_policy.py stack')
+        self.assertEqual(r.returncode, 23, r.stderr)
+        self.assertNotEqual(r.returncode, 15)
 
 
 if __name__ == '__main__':

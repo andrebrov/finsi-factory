@@ -5,7 +5,7 @@
   rex-team dissolve <bean> [--abandon]   stop members, remove worktrees, branches and state, clear the reviewers
   rex-team send <bean> <role> <file>     send a prompt file's path to one member (guarded delivery, never pasted)
   rex-team park <bean>                   stop a READY team's seats and free its slot; keeps worktrees, branches and evidence
-  rex-team review <reviewer> <file>      send a prompt file's path to one standing reviewer (opus, sol or carbon)
+  rex-team review <reviewer> <file>      send a prompt file's path to one standing reviewer (opus, sol, carbon or light)
   rex-team goal <bean>                   give the team's lead seat (Sonnet) a /goal to take the bean to READY
   rex-team start <bean> [--coder ROLE]   spawn, then goal
   rex-team run <bean> [--self ROLE]      run the spec stage: requirements, two reviews, one revision (stops for the founder);

@@ -189,6 +189,7 @@ class Record(unittest.TestCase):
 class Prompts(unittest.TestCase):
     ROOT = Path(__file__).resolve().parents[1] / 'prompts/factory'
     ALLOWED = {'bean', 'dir', 'review_file', 'done_file', 'round', 'review_files', 'tools'}
+    EXTRA = {'08-restamp': {'who', 'old_tip', 'tip', 'receipt'}}   # app4-6e6g: the restamp prompt is rendered by the conductor, not by rex-team
 
     def test_every_stage_has_a_template(self):
         for name in ('01-requirements', '02-review-requirements', '03-coder', '04-revise-requirements', '00-goal', '05-code-review', '06-coder-fix', '07-resume-coder'):
@@ -198,7 +199,8 @@ class Prompts(unittest.TestCase):
         import re
         for path in self.ROOT.glob('*.md'):
             used = set(re.findall(r'\{([a-z_]+)\}', path.read_text()))
-            self.assertLessEqual(used, self.ALLOWED, f'{path.name}: {used - self.ALLOWED}')
+            allowed = self.ALLOWED | self.EXTRA.get(path.stem, set())
+            self.assertLessEqual(used, allowed, f'{path.name}: {used - allowed}')
 
     def test_rendering_leaves_no_placeholder_and_names_the_bean_and_dir(self):
         text = ft.render_prompt('02-review-requirements', bean='app4-jet7', dir='/d', review_file='r.md', done_file='x.done')
@@ -236,6 +238,24 @@ class Prompts(unittest.TestCase):
         for needle in ('/t/herdr-fleet/bin/rex-team', 'READY', 'TWO review rounds', 'needs-you.md', '/d/ready.md', 'app4-jet7', 'Never send to your own seat',
                        'Do not push or land'):
             self.assertIn(needle, text)
+        self.assertNotRegex(text, r'\{[a-z_]+\}')
+
+    def test_the_goal_routes_a_simple_bean_to_the_light_reviewer_only_and_keeps_the_strong_path_for_a_critical_one(self):
+        text = ft.render_prompt('00-goal', bean='app4-jet7', dir='/d', tools='/t/herdr-fleet')
+        self.assertIn('python3 -B /t/herdr-fleet/lib/factory_land_policy.py criticality <coder worktree> <tip> app4-jet7 /t/herdr-fleet/../..', text)
+        simple = text[text.index('`VERDICT simple`'):text.index('`VERDICT critical`')]
+        self.assertIn('ONLY `factory-light-reviewer`', simple)
+        self.assertIn('Do not ask opus, sol or carbon', simple)
+        self.assertIn('out of quota or cannot run', simple)
+        self.assertIn('Opus APPROVE alone is then enough', simple)
+        critical = text[text.index('`VERDICT critical`'):text.index('A reviewer that is out of quota')]
+        for needle in ('factory-opus-reviewer', 'factory-sol-reviewer', 'factory-carbon-reviewer', 'Opus plus Sol or Carbon',
+                       'an Opus outage means a critical bean waits', 'never counts for a critical bean'):
+            self.assertIn(needle, critical)
+        self.assertNotIn('at least one strong reviewer (opus or sol)', text)
+        self.assertIn('~/.local/share/fleet-reports/factory-light-reviewer-review-app4-jet7-by-codex-coder.md', text)
+        self.assertIn('`REVIEWED: <full tip sha>` then `VERDICT: APPROVE|CHANGES`', text)
+        self.assertIn('<factory-light-reviewer|factory-opus-reviewer|factory-sol-reviewer|factory-carbon-reviewer>', text)
         self.assertNotRegex(text, r'\{[a-z_]+\}')
 
     def test_the_code_review_template_demands_verification_and_a_verdict_line(self):

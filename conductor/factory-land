@@ -1,10 +1,17 @@
 #!/bin/bash
 # factory-land <bean>: register one reviewed factory bean READY on the lander, from the Studio.
-# The recipe that took a day to learn (2026-12-15), as code. Refuses unless every receipt at the exact tip says APPROVE.
+# The recipe that took a day to learn (2026-12-15), as code. Refuses unless the receipts at the exact tip satisfy the same rule the
+# conductor applies (app4-qpbi, one function: lib/factory_conductor.py admission, reached through `factory_land_policy.py admit`):
+#   no CHANGES at the tip; a simple bean needs Opus, or the light seat, or Carbon when the lander's FLEET_ROSTER lists it;
+#   a critical bean (migration, publish/receipt, auth/tenant, money, agent-execution, fleet-control, contracts/, [critical]
+#   title or tag, or an unreadable diff/bean) needs Opus AND (Sol or Carbon). Sol alone never counts. Only the receipts that
+#   count are copied to the lander (never the light receipt of a critical bean).
 #   0. admit the tip the way the lander will (app4-c4uj), BEFORE anything leaves this machine:
 #        D1 every unlanded non-merge commit SUBJECT names the bean (the lander's own gate; a body trailer does not count)
 #        D2 every migration the branch adds is listed in the lander's held-migrations.txt
 #        D3 the static Bun pin/ratchet check passes on a scratch tree of the exact tip
+#        D5 the lander's READY guards (app4-1fdr), the scripts taken from origin/main (never the branch's copies): beans-seat-guard
+#           per unlanded commit, beans-lead-guard on fork..tip, check-warehouse-port-diff; all three run, every refusal is listed
 #        D4 `git merge-tree` against current origin/main conflicts only in generated/pin files
 #        E  replaying the unlanded commits one at a time onto origin/main (the lander's restack) applies
 #      The "unlanded" selection and the generated/pin policy are the lander's OWN helpers (fleet_batch_atoms.py,
@@ -20,15 +27,21 @@
 # Exit codes. Deterministic content refusals (the conductor spends the tip, a new tip is needed):
 #   10 a commit subject does not name the bean   11 a new migration is not in held-migrations.txt   12 pin/ratchet refusal
 #   13 a commit does not replay onto origin/main 14 merge-tree conflicts outside generated/pin files
+#   15 a tooling commit stacked on the unlanded factory stack names another bean
+#   16 a READY guard (beans-seat-guard, beans-lead-guard, check-warehouse-port-diff) refused: exit 1 WITH its own marker and no
+#      crash signature. A guard's git/read failure also exits 1 with its marker, so it reads as a refusal and spends the tip (accepted).
 # Everything else is transient and never spends a tip. No external tool's own exit status is ever returned (a tool that
 # exits 11 must not read as "held migration"); each failure maps to:
-#   2 no coder worktree, 3 receipt missing or not APPROVE at the exact tip, 4 the lander worktree is not at the tip,
+#   2 no coder worktree, 3 the receipts do not satisfy the rule at the exact tip (missing, stale, CHANGES, too few), 4 the lander worktree is not at the tip,
 #   20 git fetch, 21 held list unreadable, 22 pin check could not run (fail closed), 23 replay/merge-tree could not run
 #   (scratch worktree, helper copy, git older than 2.38), 24 git ls-remote, 25 git push, 26 scp, 27 ssh, 28 any other
-#   admission-tool failure (git, beans, mktemp, a python helper crash).
+#   admission-tool failure (git, beans, mktemp, a python helper crash, the lander's roster unreadable, an unreadable diff or
+#   bean when that is what stops admission), 29 a READY guard could not run (script missing from origin/main, exit status other than
+#   0/1, exit 1 without its own marker or with a node crash signature, a silent exit 0 from the lead guard); 29 wins over 16 when
+#   one guard refused and another could not run, so the tip is not spent on a partial verdict.
 set -Eeuo pipefail
 # Structural guarantee: any command that fails without an explicit handler ends the script with 28, never with that
-# tool's own status (a tail/sed/cat that exits 11 must not read as a held-migration refusal, 10-14 spend a tip).
+# tool's own status (a tail/sed/cat that exits 11 must not read as a held-migration refusal, 10-16 spend a tip).
 trap 'echo "factory-land: a tool failed unexpectedly (line $LINENO); nothing was admitted, try again" >&2; exit 28' ERR
 
 bean="${1:?usage: factory-land app4-xxxx [tip]}"
@@ -67,34 +80,71 @@ tip=$(git -C "$wt" rev-parse HEAD) || fail 28 "git rev-parse HEAD failed in $wt"
   || fail 3 "the worktree HEAD $tip is not the tip $expect_tip the conductor decided on; the coder moved it, try again on the next tick"
 branch="fleet/rex-codex-coder-$short"
 
-receipts=()
-for who in opus sol; do
-  f="$reports/factory-$who-reviewer-review-$bean-by-codex-coder.md"
-  [ -f "$f" ] || continue
-  last=$(tail -2 "$f") || fail 28 "could not read the receipt $f"
-  last="${last//$'\n'/ }"
-  if [ "$last" != "REVIEWED: $tip VERDICT: APPROVE" ]; then
-    echo "factory-land: the $who receipt does not APPROVE the exact tip $tip; ask the reviewer to restamp it" >&2
-    exit 3
-  fi
-  receipts+=("$f")
-done
-[ "${#receipts[@]}" -gt 0 ] || { echo "factory-land: no reviewer receipt for $bean in $reports" >&2; exit 3; }
-
 # --- admission: everything the lander will refuse, checked before the first push -----------------------------------
 ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20)
 git -C "$wt" fetch -q origin main || fail 20 "git fetch origin main failed in $wt; nothing was pushed, try again"
 main_sha=$(git -C "$wt" rev-parse --verify "origin/main^{commit}") || fail 28 "cannot resolve origin/main in $wt"
 base=$(git -C "$wt" merge-base origin/main "$tip") || fail 28 "no merge-base between origin/main and $tip"
 
+# Which receipts admit this tip: one decision, the conductor's own (lib/factory_conductor.py admission). It needs the fetched
+# origin/main for the diff, and nothing has left this machine yet. ROSTER_CMD must stay equal to factory_land_policy.ROSTER_REMOTE_COMMAND.
+export PYTHONDONTWRITEBYTECODE=1
+checkout="$here/../../.."
+admit_rc=0
+admit_out=$(python3 "$policy" admit "$reports" "$wt" "$tip" "$bean" "$checkout" -- \
+  ssh "${ssh_opts[@]}" "$box" "sed -n '/^\(export \)\{0,1\}FLEET_ROSTER=/p' ~/.config/rex-fleet/env" 2>"$scratch/admit.err") || admit_rc=$?
+if [ "$admit_rc" -ne 0 ]; then
+  admit_err=$(cat "$scratch/admit.err") || fail 28 "could not read the admission diagnostics"
+  echo "$admit_err" >&2
+  fail 28 "the admission helper failed (exit $admit_rc); nothing was pushed, try again"
+fi
+receipts=()
+admit_first=""
+while IFS= read -r line; do
+  if [ -z "$admit_first" ]; then admit_first="$line"; continue; fi
+  case "$line" in
+    "RECEIPT "*) receipts+=("${line#RECEIPT }") ;;
+    *) fail 28 "unexpected line from the admission helper: $line" ;;
+  esac
+done <<<"$admit_out"
+case "$admit_first" in
+  "REFUSE "*) fail 3 "${admit_first#REFUSE }" ;;
+  ADMIT) [ "${#receipts[@]}" -gt 0 ] || fail 28 "the admission helper admitted the tip without naming a receipt" ;;
+  *) fail 28 "unexpected answer from the admission helper: $admit_first" ;;
+esac
+
 # The lander's own helpers, from origin/main (the factory branch's copies are stale), read-only in a scratch directory.
 mkdir "$scratch/main" "$scratch/state" || fail 28 "could not create scratch directories"
 git -C "$wt" archive origin/main tools/herdr-fleet/lib | tar -x -C "$scratch/main" \
   || fail 23 "could not copy the lander's helpers from origin/main (git archive); nothing was pushed"
+# The READY guards come from the same tree; a missing scripts/git-hooks there is D5's own 29, not the helper-copy 23 above.
+guards_archive_rc=0
+git -C "$wt" archive origin/main scripts/git-hooks 2>"$scratch/guards-archive.err" | tar -x -C "$scratch/main" 2>>"$scratch/guards-archive.err" || guards_archive_rc=$?
 lib="$scratch/main/tools/herdr-fleet/lib"
-export PYTHONDONTWRITEBYTECODE=1
 commits=$(python3 "$lib/fleet_batch_atoms.py" unlanded "$wt" "$tip" "$main_sha" "$scratch/state") \
   || fail 28 "the lander's unlanded selection (fleet_batch_atoms.py unlanded) failed"
+
+# D0: stacked-base refusal - exit 15 when an unlanded tooling commit names a different bean.
+# Zero commit args -> VERDICT admitted, exit 0. VERDICT refused -> exit 15. Anything else or a crash -> exit 23.
+if [ -n "$commits" ]; then
+  policy_rc=0
+  policy_out=$(python3 "$policy" stack "$bean" "$wt" $commits 2>"$scratch/policy.err") || policy_rc=$?
+  if [ "$policy_rc" -ne 0 ]; then
+    policy_err=$(cat "$scratch/policy.err") || fail 28 "could not read the policy diagnostics"
+    echo "$policy_err" >&2
+    fail 23 "factory-land policy stack could not run (exit $policy_rc); nothing was pushed"
+  fi
+  policy_verdict="${policy_out%%$'\n'*}"
+  case "$policy_verdict" in
+    "VERDICT refused")
+      offenders="${policy_out#*$'\n'}"
+      fail 15 "$branch carries commit(s) stacked on unlanded factory commit(s) that name another bean: rebase on origin/main or land the stack first. Offenders:
+$offenders"
+      ;;
+    "VERDICT admitted") ;;
+    *) fail 23 "unexpected verdict from factory-land policy stack: $policy_verdict" ;;
+  esac
+fi
 
 # D1: only the SUBJECT speaks for a commit; a commit touching nothing but this bean's own file is also its own.
 foreign=""
@@ -171,6 +221,48 @@ case "$rc" in
   3) echo "$pin_err" >&2; fail 12 "the static Bun pin/ratchet check refuses $tip (the lander would refuse READY); repair the pin on a new tip" ;;
   *) echo "$pin_out" >&2; echo "$pin_err" >&2; fail 22 "the pin check could not run (node exited $rc); nothing was admitted (fail closed)" ;;
 esac
+
+# D5: the lander's READY guards (app4-1fdr), run from origin/main's copies, against the exact tip. All of them run so one
+# refusal lists everything; the verdict is 16 only when every guard ran. Classification of one guard run:
+#   exit 0 -> pass (the lead guard must also print its "[bean-lead] checked=" line: a silent 0 means its entry point never ran);
+#   exit 1 -> a refusal ONLY when the output carries that guard's own marker and no node crash signature (a node crash
+#     can exit 1 too); a git/read failure inside a guard prints its marker and exits 1, so it reads as a refusal (accepted);
+#   anything else -> the guard could not run.
+guards_dir=""
+if [ "$guards_archive_rc" -eq 0 ]; then guards_dir=$(cd "$scratch/main/scripts/git-hooks" 2>/dev/null && pwd -P) || guards_dir=""; fi
+for g in beans-seat-guard beans-lead-guard check-warehouse-port-diff; do
+  [ -n "$guards_dir" ] && [ -f "$guards_dir/$g.mjs" ] \
+    || fail 29 "the READY guard scripts/git-hooks/$g.mjs is missing from origin/main (or scripts/git-hooks could not be copied); nothing was pushed, try again"
+done
+guard_report=""; guards_refused=0; guards_crashed=0
+run_guard() {  # run_guard LABEL MARKER SCRIPT ARGS... ; node runs in the coder worktree (port-diff's git calls need its repo)
+  local label="$1" marker="$2" out rc=0 verdict=crashed
+  shift 2
+  out=$( (trap - ERR; cd "$wt" && node "$@") 2>&1 ) || rc=$?
+  case "$rc" in
+    0) verdict=pass
+       if [ "$marker" = "[bean-lead]" ] && [[ "$out" != *"[bean-lead] checked="* ]]; then verdict=crashed; fi ;;
+    1) if [[ "$out" == *"$marker"* ]] && [[ "$out" != *"Node.js v"* ]] && [[ "$out" != *"node:internal"* ]] \
+         && ! [[ $'\n'"$out" =~ $'\n'[[:space:]]+at[[:space:]] ]]; then verdict=refused; fi ;;
+  esac
+  case "$verdict" in
+    refused) guards_refused=$((guards_refused + 1)) ;;
+    crashed) guards_crashed=$((guards_crashed + 1)) ;;
+  esac
+  if [ "$verdict" != pass ]; then guard_report="$guard_report
+--- $label (exit $rc, $verdict)
+$out"; fi
+  return 0
+}
+for c in $commits; do
+  run_guard "beans-seat-guard ${c:0:9}" "[pre-push]" "$guards_dir/beans-seat-guard.mjs" "$wt" origin/main "$c^..$c"
+done
+run_guard "beans-lead-guard $base..${tip:0:9}" "[bean-lead]" "$guards_dir/beans-lead-guard.mjs" --ranges "$wt" "$base..$tip"
+run_guard "check-warehouse-port-diff" "[pre-push]" "$guards_dir/check-warehouse-port-diff.mjs" --forks "$base" "$tip"
+if [ "$guards_crashed" -gt 0 ]; then
+  fail 29 "a READY guard could not run (the tip is not spent; refusals, if any, are listed too); nothing was pushed, try again:$guard_report"
+fi
+[ "$guards_refused" -eq 0 ] || fail 16 "the lander's READY guards refuse $tip (it would refuse READY); fix the bean files or the diff on a new tip:$guard_report"
 
 # D4: a merge against current origin/main may conflict only in files the lander regenerates.
 mt_rc=0

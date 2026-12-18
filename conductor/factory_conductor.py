@@ -13,6 +13,8 @@ import json
 import re
 import time
 
+import fleet_review_risk as frr  # same lib directory; the lander's own path rules, never copied
+
 MAX_TEAMS = 7
 RELEASE_WAIT_SECONDS = 20 * 60
 RELEASE_MIN_GAP_SECONDS = 2 * 3600
@@ -62,6 +64,70 @@ def refill_candidates(beans, taken, landed, blocked_by_open):
     return [b['id'] for b in picked]
 
 
+# --- criticality and admission (app4-qpbi) ----------------------------------------------------------------------
+
+PUBLISH_RECEIPT_RE = re.compile(r'^backend/src/.*(publish|receipt)', re.I)
+CONTRACT_RE = re.compile(r'^contracts/')
+REVIEWERS = ('opus', 'sol', 'carbon', 'light')
+
+
+def critical_reasons(paths, title, tags):
+    """Sorted reasons the bean is critical; [] means simple. paths=None means the diff could not be read (critical)."""
+    reasons = set()
+    if paths is None:
+        reasons.add('unreadable_diff')
+    else:
+        reasons.update(frr.classify(paths))
+        for path in paths:
+            if frr.NON_CODE.search(path):
+                continue
+            if PUBLISH_RECEIPT_RE.search(path):
+                reasons.add('publish_receipt')
+            if CONTRACT_RE.search(path):
+                reasons.add('cross_service_contract')
+    if '[critical]' in (title or '').lower() or any(str(t).lower() == 'critical' for t in (tags or [])):
+        reasons.add('title_tag')
+    return sorted(reasons)
+
+
+def admission(receipts, tip, critical, carbon_rostered):
+    """(needed, copy) for one decision shared by the conductor and factory-land.
+
+    receipts: {reviewer: receipt text or None} for opus, sol, carbon, light. needed: the approvers that satisfy the rule,
+    [] when it is not satisfied. copy: every reviewer with an APPROVE at tip, without 'light' when the bean is critical.
+    critical() and carbon_rostered() are callables, each called at most once and only when the answer depends on it.
+
+    The rule (main's lander gate is a fact: Sol shares the author's harness and never counts alone; agy is not strong):
+      any CHANGES at the tip refuses; critical bean = Opus AND (Sol or Carbon); simple bean = Opus, or the light seat,
+      or Carbon when the lander's roster lists it. Sol alone never counts.
+    """
+    verdicts = {who: receipt_verdict(receipts.get(who) or '', tip) for who in REVIEWERS}
+    if 'CHANGES' in verdicts.values():
+        return [], []
+    approvers = [who for who in REVIEWERS if verdicts[who] == 'APPROVE']
+    memo = {}
+
+    def is_critical():
+        if 'critical' not in memo:
+            memo['critical'] = bool(critical())
+        return memo['critical']
+
+    opus, sol, carbon, light = (who in approvers for who in REVIEWERS)
+    needed = []
+    if opus and (sol or carbon):
+        needed = ['opus'] + [who for who in ('sol', 'carbon') if who in approvers]   # enough for either kind of bean
+    elif opus:
+        needed = [] if is_critical() else ['opus']
+    elif light:
+        needed = [] if is_critical() else ['light']
+    elif carbon:
+        needed = ['carbon'] if (not is_critical() and carbon_rostered()) else []
+    if not needed:
+        return [], []
+    copy = [who for who in approvers if who != 'light' or not is_critical()]
+    return needed, copy
+
+
 # --- land -------------------------------------------------------------------------------------------------------
 
 def receipt_verdict(text, tip):
@@ -101,8 +167,10 @@ def land_action(bean, tip, receipts, needed, on_main, registered, lander_busy, s
 # --- registration state, keyed by (bean, tip) ---------------------------------------------------------------------
 
 REGISTRATION_STALL_SECONDS = 15 * 60
-REFUSAL_EXIT_CODES = (10, 11, 12, 13, 14)
-_REFUSAL_MARKERS = ('REFUSED READY', 'READY refused')
+REFUSAL_EXIT_CODES = (10, 11, 12, 13, 14, 15, 16)
+_REFUSAL_MARKERS = ('REFUSED READY', 'READY refused', '[pre-push] push refused', 'returned non-zero exit status')
+ALERT_REPEAT_THRESHOLD = 10
+_FAILURE_PRUNE_SECONDS = 7 * 86400
 _SECTIONS = ('READY:', 'STACKING:', 'GATING:', 'DROPPED:', 'LANDED:', 'LANDED SLICES:')
 
 
@@ -118,7 +186,7 @@ def normalize_registered(raw):
 
 
 def is_refusal_exit(code):
-    """factory-land exit codes 10-14 are deterministic content refusals (they spend the tip); everything else is transient."""
+    """factory-land exit codes 10-16 are deterministic content refusals (they spend the tip); everything else is transient."""
     return code in REFUSAL_EXIT_CODES
 
 
@@ -149,6 +217,50 @@ def _tips_match(registered, printed):
     return registered.startswith(printed) or printed.startswith(registered)
 
 
+def registration_verdict(log_tail, bean):
+    """('refused', line) | ('ready', line) | ('pending', '') from a log tail.
+
+    refused when a line contains any refusal marker or 'do not name <bean>'.
+    ready only for a line matching \bREADY\b with no refusal text; else pending.
+    """
+    lines = [l.strip() for l in (log_tail or '').splitlines() if l.strip()]
+    for line in lines:
+        if any(m in line for m in _REFUSAL_MARKERS) or f'do not name {bean}' in line:
+            return 'refused', line
+    for line in lines:
+        if re.search(r'\bREADY\b', line):
+            return 'ready', line
+    return 'pending', ''
+
+
+def split_log(text):
+    """(mtime|None, tail): parse the MTIME header that log_tail_command prints.
+
+    No header (legacy tests, missing log) -> (None, text); mtime None counts as fresh.
+    """
+    lines = text.split('\n')
+    if lines and lines[0].startswith('MTIME '):
+        if not re.fullmatch(r'MTIME [0-9]+', lines[0].strip()):
+            raise ValueError(f'malformed log header: {lines[0][:40]!r}')  # a present file with a bad header is an error, never "fresh"
+        return int(lines[0].split()[1]), '\n'.join(lines[1:])
+    return None, text
+
+
+def log_is_fresh(mtime, registered_at, skew=120):
+    """True when the log was written no earlier than skew seconds before the registration.
+
+    mtime is None (no header / missing log) counts as fresh so legacy behaviour is unchanged.
+    """
+    if mtime is None:
+        return True
+    return mtime >= registered_at - skew
+
+
+def clear_alert_kind(reason):
+    """Alert kind for a cleared registration, from the outcome text registration_outcome selected."""
+    return 'lander_dropped' if reason.startswith(('dropped by the lander:', 'stalled:')) else 'lander_refused'
+
+
 def lander_tip_state(status_text, bean, tip):
     """'same' when a live section lists the bean at this tip, 'other' when it lists the bean at a different tip, else 'absent'.
 
@@ -170,17 +282,28 @@ def lander_tip_state(status_text, bean, tip):
 
 
 def log_tail_command(path):
-    """Remote command: the tail of a registration log. A MISSING log (not even a symlink there) is an empty read (exit 0); any other lookup or read error (a symlink loop, a permission failure) exits
-    non-zero so the caller raises instead of reading a failed read as 'no READY line' (a stall)."""
-    return f'if [ -e {path} ] || [ -L {path} ]; then tail -n 30 {path}; fi'
+    """Remote command: the tail of a registration log with an MTIME header.
+
+    A MISSING log (not even a symlink there) is an empty read (exit 0).
+    A present file whose stat or tail fails, or whose stat is not an integer, is an error (non-zero): the caller
+    raises instead of reading a failed read as 'no READY line' (a stall) or as a fresh log.
+    stat is portable: stat -c %Y (Linux) else stat -f %m (BSD/macOS); stat and tail run separately.
+    """
+    return (f'if [ -e {path} ] || [ -L {path} ]; then '
+            f'm=$(stat -c %Y {path} 2>/dev/null || stat -f %m {path} 2>/dev/null) || exit 1; '
+            f'case "$m" in ""|*[!0-9]*) exit 1;; esac; '
+            f'body=$(tail -n 30 {path}) || exit 1; '
+            f'echo "MTIME $m"; printf "%s\\n" "$body"; fi')
 
 
-def registration_outcome(status_text, log_tail, bean, tip, age_seconds, process_alive, stall_seconds=REGISTRATION_STALL_SECONDS):
+def registration_outcome(status_text, log_tail, bean, tip, age_seconds, process_alive, stall_seconds=REGISTRATION_STALL_SECONDS, log_fresh=True):
     """('keep', notice) or ('clear', reason) for one registered bean, from what the lander shows now.
 
-    process_alive: True, False, or None (unknown: the ssh read failed). Rules in order, first match wins (decision 3, round 3):
-    DROPPED for this exact tip; a live section (READY/STACKING/GATING); under 15 minutes old; unknown process; a refusal
-    line in the log; stalled (process gone, in no section, no READY or refusal line); otherwise keep."""
+    process_alive: True, False, or None (unknown: the ssh read failed). Rules in order, first match wins:
+    (1) DROPPED for this exact tip; (2) a live section (READY/STACKING/GATING); (3) NEW: if log_fresh and the
+    log verdict is refused -> clear; (4) age < 15 min keep; (5) process unknown keep; (6) stalled clear, else keep.
+    When log_fresh is False the log tail is treated as empty everywhere (refusal and stall rule).
+    """
     for section, line in _sections(status_text):
         if section == 'DROPPED:' and f'{bean}--' in line:
             found = re.search(r'@([0-9a-f]{7,40})', line)
@@ -192,14 +315,15 @@ def registration_outcome(status_text, log_tail, bean, tip, age_seconds, process_
             if section == 'READY:' and f'{bean}--' in line and held:
                 return 'keep', f'held: {held.group(1)}'
         return 'keep', ''
+    if log_fresh:
+        verdict, line = registration_verdict(log_tail, bean)
+        if verdict == 'refused':
+            return 'clear', line
     if age_seconds < stall_seconds:
         return 'keep', ''
     if process_alive is None:
         return 'keep', ''
-    lines = [l.strip() for l in (log_tail or '').splitlines() if l.strip()]
-    for line in lines:
-        if any(m in line for m in _REFUSAL_MARKERS) or f'do not name {bean}' in line:
-            return 'clear', line
+    lines = [l.strip() for l in (log_tail or '').splitlines() if l.strip()] if log_fresh else []  # a stale log is empty for the stall rule too
     if process_alive is False and not any(re.search(r'\bREADY\b', l) for l in lines):
         return 'clear', 'stalled: registration process ended with no READY or refusal'
     return 'keep', ''
@@ -278,6 +402,120 @@ def bean_in_flight(status_text, bean):
         live.append(line)
     return any(f'{bean}--' in line for line in live)
 
+
+# --- repeat-failure alarm -----------------------------------------------------------------------------------------
+
+def failure_key(step, bean, message):
+    """f'{step}:{bean or "-}:{normalised}' where normalised lower-cases, strips ISO-8601 and HH:MM:SS timestamps,
+    collapses hex runs of 7-40 chars (with at least one digit) to <sha>, digit runs of 3+ digits to <n>
+    (2-digit exit codes stay), collapses whitespace, and cuts to 120 characters (cap on normalised only)."""
+    msg = message.lower()
+    msg = re.sub(r'\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?', '', msg)
+    msg = re.sub(r'\d{2}:\d{2}:\d{2}', '', msg)
+    msg = re.sub(r'\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b', '<sha>', msg)
+    msg = re.sub(r'\d{3,}', '<n>', msg)
+    msg = re.sub(r'\s+', ' ', msg).strip()
+    normalised = msg[:120]
+    return f'{step}:{bean or "-"}:{normalised}'
+
+
+def record_failure(failures, key, now):
+    """Record a failure under key; return the threshold just crossed, or None.
+
+    Entry {count, first, last, next_alert} with next_alert starting at 10; count += 1; when count >= next_alert
+    return next_alert and set next_alert *= 2 (10, 20, 40, 80). Entries whose last is older than 7 days are pruned.
+    """
+    for k in list(failures.keys()):
+        if now - failures[k].get('last', 0) >= _FAILURE_PRUNE_SECONDS:
+            del failures[k]
+    entry = failures.get(key)
+    if entry is None:
+        entry = {'count': 0, 'first': now, 'last': now, 'next_alert': ALERT_REPEAT_THRESHOLD}
+        failures[key] = entry
+    entry['count'] += 1
+    entry['last'] = now
+    if entry['count'] >= entry['next_alert']:
+        threshold = entry['next_alert']
+        entry['next_alert'] *= 2
+        return threshold
+    return None
+
+
+def record_success(failures, step, bean):
+    """Remove failure keys starting f'{step}:{bean or "-"}:` (a success resets that step/bean's count)."""
+    prefix = f'{step}:{bean or "-"}:'
+    for k in list(failures.keys()):
+        if k.startswith(prefix):
+            del failures[k]
+
+
+def note_failure(state, step, bean, message):
+    """Record a failure and queue a repeat alert when the threshold is crossed."""
+    failures = state.setdefault('failures', {})
+    key = failure_key(step, bean, message)
+    threshold = record_failure(failures, key, now())
+    if threshold is not None:
+        entry = failures[key]
+        alert_key = f'repeat:{key}:{entry["first"]}:{threshold}'
+        enqueue_alert(state, alert_key, bean, 'repeat_failure', f'{key} x{threshold}')
+
+
+def note_success(state, step, bean):
+    """Reset the failure count for a step/bean."""
+    failures = state.setdefault('failures', {})
+    record_success(failures, step, bean)
+
+
+def run_step(state, name, step):
+    """Run one tick step; count successes and failures. Re-raises exceptions for the caller to log."""
+    try:
+        result = step()
+    except Exception as err:
+        note_failure(state, name, None, str(err))
+        raise
+    note_success(state, name, None)
+    return result
+
+
+def enqueue_alert(state, key, bean, kind, line):
+    """Queue an alert entry; no-op if key is already in alert_sent or alert_outbox.
+
+    alert_sent: list of strings, newest last, capped at 500. alert_outbox: list of {key, bean, kind, line}.
+    """
+    sent = state.setdefault('alert_sent', [])
+    outbox = state.setdefault('alert_outbox', [])
+    if key in sent:
+        return
+    for entry in outbox:
+        if entry.get('key') == key:
+            return
+    outbox.append({'key': key, 'bean': bean, 'kind': kind, 'line': line})
+
+
+def drain_outbox(state, write):
+    """Drain the alert outbox: call write(entry) for each; on success move its key to alert_sent and remove it;
+    on OSError leave it queued and continue. Returns the delivered entries."""
+    delivered = []
+    outbox = state.get('alert_outbox', [])
+    sent = state.setdefault('alert_sent', [])
+    remaining = []
+    for entry in outbox:
+        try:
+            write(entry)
+            delivered.append(entry)
+            key = entry['key']
+            if key not in sent:
+                sent.append(key)
+            if len(sent) > 500:
+                sent = sent[-500:]
+        except OSError:
+            remaining.append(entry)
+    state['alert_outbox'] = remaining
+    state['alert_sent'] = sent
+    return delivered
+
+
+# --- state load/save ----------------------------------------------------------------------------------------------
 
 def load_state(path):
     try:

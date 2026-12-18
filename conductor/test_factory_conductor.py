@@ -3,6 +3,7 @@
 
 Run: python3 -B -m unittest tools/herdr-fleet/tests/test_factory_conductor.py
 """
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 
 import factory_conductor as fc  # noqa: E402
+import factory_land_policy as flp  # noqa: E402
 
 TIP = 'a' * 40
 OLD = 'b' * 40
@@ -199,8 +201,8 @@ HELD_LINE = f'  {BEAN}--1b9d fleet/rex-codex-coder-7y1z@{T1[:9]} [held:needs mig
 REFUSAL = f'REFUSED READY: production migration status unavailable for 1303_x.sql'
 
 
-def outcome(status='', log='', tip=T1, age=OLD_AGE, alive=False, bean=BEAN):
-    return fc.registration_outcome(status, log, bean, tip, age, alive)
+def outcome(status='', log='', tip=T1, age=OLD_AGE, alive=False, bean=BEAN, log_fresh=True):
+    return fc.registration_outcome(status, log, bean, tip, age, alive, log_fresh=log_fresh)
 
 
 class RegistrationKey(unittest.TestCase):
@@ -270,8 +272,9 @@ class RegistrationOutcome(unittest.TestCase):
         self.assertEqual(kind, 'keep')
         self.assertIn('held: needs migration 1301', text)
 
-    def test_a_young_registration_with_a_refusal_line_is_kept(self):
-        self.assertEqual(outcome(log=REFUSAL, age=YOUNG)[0], 'keep')
+    def test_a_young_registration_with_a_refusal_line_is_cleared_when_fresh(self):
+        self.assertEqual(outcome(log=REFUSAL, age=YOUNG)[0], 'clear')
+        self.assertEqual(outcome(log=REFUSAL, age=YOUNG)[1], REFUSAL)
 
     def test_a_young_registration_whose_process_ended_without_ready_is_kept(self):
         self.assertEqual(outcome(age=YOUNG, alive=False)[0], 'keep')
@@ -288,8 +291,9 @@ class RegistrationOutcome(unittest.TestCase):
     def test_an_old_alive_registration_is_never_cleared_by_age(self):
         self.assertEqual(outcome(log='building\n', alive=True, age=10 * 3600)[0], 'keep')
 
-    def test_an_unknown_process_is_kept_even_with_a_refusal_line(self):
-        self.assertEqual(outcome(log=REFUSAL, alive=None)[0], 'keep')
+    def test_an_unknown_process_is_cleared_by_a_fresh_refusal_line(self):
+        self.assertEqual(outcome(log=REFUSAL, alive=None)[0], 'clear')
+        self.assertEqual(outcome(log=REFUSAL, alive=None)[1], REFUSAL)
 
     def test_the_stall_age_is_fifteen_minutes(self):
         self.assertEqual(fc.REGISTRATION_STALL_SECONDS, 15 * 60)
@@ -328,6 +332,110 @@ class LiveTip(unittest.TestCase):
         self.assertEqual(fc.lander_tip_state(status_with(dropped=DROP_LINE), BEAN, T1), 'absent')
 
 
+class RegistrationVerdict(unittest.TestCase):
+    """registration_verdict(log_tail, bean) -> ('refused', line) | ('ready', line) | ('pending', '')."""
+
+    def test_refused_read_ready_marker(self):
+        self.assertEqual(fc.registration_verdict('REFUSED READY: x\n', BEAN)[0], 'refused')
+
+    def test_refused_ready_refused_marker(self):
+        self.assertEqual(fc.registration_verdict(f'{BEAN} READY refused: x\n', BEAN)[0], 'refused')
+
+    def test_refused_pre_push_push_refused_marker(self):
+        self.assertEqual(fc.registration_verdict('[pre-push] push refused\n', BEAN)[0], 'refused')
+
+    def test_refused_non_zero_exit_status_marker(self):
+        self.assertEqual(fc.registration_verdict('returned non-zero exit status 1\n', BEAN)[0], 'refused')
+
+    def test_refused_do_not_name_marker(self):
+        self.assertEqual(fc.registration_verdict(f'do not name {BEAN}\n', BEAN)[0], 'refused')
+
+    def test_ready_line_is_ready(self):
+        self.assertEqual(fc.registration_verdict(f'READY {BEAN}\n', BEAN)[0], 'ready')
+
+    def test_pending_when_no_refusal_or_ready(self):
+        self.assertEqual(fc.registration_verdict('just building\n', BEAN)[0], 'pending')
+
+    def test_beans_seat_guard_mention_is_not_a_refusal(self):
+        self.assertEqual(fc.registration_verdict('ran beans-seat-guard\n', BEAN)[0], 'pending')
+
+    def test_gating_log_is_not_a_refusal(self):
+        self.assertEqual(fc.registration_verdict('GATING: waiting for CI\n', BEAN)[0], 'pending')
+
+    def test_ready_refused_line_clears_a_young_absent_registration(self):
+        kind, reason = outcome(log='READY refused: Command \'[node]\' returned non-zero exit status 1.\n',
+                               age=30, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'clear')
+        self.assertEqual(reason, 'READY refused: Command \'[node]\' returned non-zero exit status 1.')
+
+    def test_pre_push_push_refused_line_clears(self):
+        kind, reason = outcome(log='[pre-push] push refused\n', age=30, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'clear')
+
+    def test_non_zero_exit_status_line_clears(self):
+        kind, reason = outcome(log='returned non-zero exit status 1\n', age=30, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'clear')
+
+    def test_do_not_name_line_clears(self):
+        kind, reason = outcome(log=f'do not name {BEAN}\n', age=30, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'clear')
+
+    def test_refusal_clears_even_when_the_process_state_is_unknown(self):
+        kind, reason = outcome(log=REFUSAL, age=30, alive=None, log_fresh=True)
+        self.assertEqual(kind, 'clear')
+
+    def test_a_live_section_still_wins_over_a_refusal_line(self):
+        for sections in (dict(ready=READY_LINE), dict(gating=READY_LINE)):
+            self.assertEqual(outcome(status_with(**sections), log=REFUSAL, age=7200, log_fresh=True)[0], 'keep')
+
+    def test_a_gating_log_is_not_a_refusal(self):
+        kind, reason = outcome(log='GATING: waiting for CI\n', age=7200, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'keep')
+
+    def test_a_log_that_merely_names_beans_seat_guard_is_not_a_refusal(self):
+        kind, reason = outcome(log='ran beans-seat-guard\n', age=7200, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'keep')
+
+    def test_a_stale_log_older_than_the_registration_is_ignored(self):
+        kind, reason = outcome(log=REFUSAL, age=30, alive=True, log_fresh=False)
+        self.assertEqual(kind, 'keep')
+
+    def test_a_stale_log_is_empty_for_the_stall_rule_too(self):
+        # process gone, no READY line in a STALE log: the stall rule sees an empty log, so it clears as stalled
+        # (a stale READY line must not rescue it)
+        kind, reason = outcome(log=f'READY {BEAN}\n', age=7200, alive=False, log_fresh=False)
+        self.assertEqual((kind, reason[:8]), ('clear', 'stalled:'))
+        self.assertEqual(outcome(log=f'READY {BEAN}\n', age=7200, alive=False, log_fresh=True)[0], 'keep')
+
+    def test_log_is_fresh_boundary(self):
+        at = 1000
+        self.assertTrue(fc.log_is_fresh(at - 120, at))
+        self.assertFalse(fc.log_is_fresh(at - 121, at))
+        self.assertTrue(fc.log_is_fresh(None, at))
+
+    def test_split_log_reads_the_mtime_header_and_tail(self):
+        mtime, tail = fc.split_log('MTIME 1000\none\nREADY x\n')
+        self.assertEqual(mtime, 1000)
+        self.assertEqual(tail, 'one\nREADY x\n')
+        mtime2, tail2 = fc.split_log('one\nREADY x\n')
+        self.assertIsNone(mtime2)
+        self.assertEqual(tail2, 'one\nREADY x\n')
+
+    def test_a_malformed_mtime_header_is_an_error_not_fresh(self):
+        for text in ('MTIME \nbody\n', 'MTIME abc\nbody\n', 'MTIME 12 34\nbody\n'):
+            with self.assertRaises(ValueError, msg=text):
+                fc.split_log(text)
+
+    def test_the_alert_kind_follows_the_selected_outcome(self):
+        self.assertEqual(fc.clear_alert_kind(outcome(status_with(dropped=f'  {BEAN}--1b9d x@{T1[:9]} boom\n'))[1]), 'lander_dropped')
+        self.assertEqual(fc.clear_alert_kind(outcome(log='', alive=False)[1]), 'lander_dropped')
+        self.assertEqual(fc.clear_alert_kind(outcome(log=REFUSAL, alive=True, age=30)[1]), 'lander_refused')
+
+    def test_a_ready_line_is_never_cleared(self):
+        kind, reason = outcome(log=f'READY {BEAN}\n', age=7200, alive=True, log_fresh=True)
+        self.assertEqual(kind, 'keep')
+
+
 class LogTailCommand(unittest.TestCase):
     """The remote read must tell a missing log (empty) from a failed read (an error), or a read failure looks like a stall."""
 
@@ -344,7 +452,9 @@ class LogTailCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / 'a.log').write_text('one\nREADY x\n')
             r = self.run_cmd(Path(d) / 'a.log')
-        self.assertEqual((r.returncode, r.stdout), (0, 'one\nREADY x\n'))
+        self.assertEqual(r.returncode, 0)
+        self.assertRegex(r.stdout, r'\AMTIME [0-9]+\none\nREADY x\n\Z')
+        self.assertEqual(fc.split_log(r.stdout)[1], 'one\nREADY x\n')
 
     def test_a_self_referential_symlink_is_an_error_not_an_empty_log(self):
         with tempfile.TemporaryDirectory() as d:
@@ -364,11 +474,93 @@ class LogTailCommand(unittest.TestCase):
 
 
 class LandExit(unittest.TestCase):
-    def test_only_ten_to_fourteen_are_deterministic_refusals(self):
-        for rc in (10, 11, 12, 13, 14):
+    def test_only_ten_to_sixteen_are_deterministic_refusals(self):
+        for rc in (10, 11, 12, 13, 14, 15, 16):
             self.assertTrue(fc.is_refusal_exit(rc), rc)
-        for rc in (0, 1, 2, 3, 4, 6, 7, 9, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 255):
+        for rc in (0, 1, 2, 3, 4, 6, 7, 9, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 255):
             self.assertFalse(fc.is_refusal_exit(rc), rc)
+
+
+class RepeatFailure(unittest.TestCase):
+    """failure_key, record_failure, record_success: pure repeat-failure alarm primitives."""
+
+    def test_the_tenth_identical_failure_queues_an_alert(self):
+        failures = {}
+        now = 1000
+        for i in range(9):
+            self.assertIsNone(fc.record_failure(failures, 'release:app4-aaaa:rex timeout', now + i))
+        self.assertEqual(fc.record_failure(failures, 'release:app4-aaaa:rex timeout', now + 9), 10)
+
+    def test_the_ninth_failure_does_not(self):
+        failures = {}
+        now = 1000
+        for i in range(9):
+            self.assertIsNone(fc.record_failure(failures, 'release:app4-aaaa:rex timeout', now + i))
+
+    def test_alerts_come_at_10_20_40_not_between(self):
+        failures = {}
+        now = 1000
+        key = 'release:app4-aaaa:rex timeout'
+        results = [fc.record_failure(failures, key, now + i) for i in range(40)]
+        self.assertEqual([r for r in results if r is not None], [10, 20, 40])
+
+    def test_keys_that_differ_only_by_pid_sha_or_timestamp_match(self):
+        failures = {}
+        now = 1000
+        self.assertEqual(fc.failure_key('release', 'app4-aaaa', 'process 12345 failed at sha a1b2c3d4e5f6'),
+                         fc.failure_key('release', 'app4-aaaa', 'process 67890 failed at sha deadbee1cafe'))
+        self.assertEqual(fc.failure_key('release', 'app4-aaaa', 'at 2026-12-17T20:29:14Z'),
+                         fc.failure_key('release', 'app4-aaaa', 'at 2026-12-17T20:31:05Z'))
+        self.assertEqual(fc.failure_key('release', 'app4-aaaa', 'at 14:30:00'),
+                         fc.failure_key('release', 'app4-aaaa', 'at 14:31:00'))
+
+    def test_different_beans_or_steps_do_not_share_a_count(self):
+        failures = {}
+        now = 1000
+        self.assertEqual(fc.failure_key('release', 'app4-aaaa', 'x'), 'release:app4-aaaa:x')
+        self.assertEqual(fc.failure_key('release', 'app4-bbbb', 'x'), 'release:app4-bbbb:x')
+        self.assertEqual(fc.failure_key('land', 'app4-aaaa', 'x'), 'land:app4-aaaa:x')
+        self.assertEqual(fc.failure_key('register', None, 'x'), 'register:-:x')
+
+    def test_a_success_resets_the_count(self):
+        failures = {}
+        now = 1000
+        key = 'release:app4-aaaa:rex timeout'
+        for i in range(9):
+            fc.record_failure(failures, key, now + i)
+        self.assertEqual(fc.record_failure(failures, key, now + 9), 10)
+        fc.record_success(failures, 'release', 'app4-aaaa')
+        self.assertNotIn(key, failures)
+        self.assertIsNone(fc.record_failure(failures, key, now + 20))
+
+    def test_the_120_char_cap_applies_to_the_message_part(self):
+        failures = {}
+        now = 1000
+        long_msg = 'x' * 200
+        key = fc.failure_key('release', 'app4-aaaa', long_msg)
+        prefix = 'release:app4-aaaa:'
+        self.assertEqual(len(key), len(prefix) + 120)
+        self.assertTrue(key.startswith(prefix))
+
+    def test_old_entries_are_pruned(self):
+        failures = {}
+        old = 1000
+        new = 1000 + 8 * 86400  # 8 days later
+        fc.record_failure(failures, 'release:app4-aaaa:rex timeout', old)
+        self.assertIn('release:app4-aaaa:rex timeout', failures)
+        fc.record_failure(failures, 'release:app4-bbbb:rex timeout', new)
+        self.assertNotIn('release:app4-aaaa:rex timeout', failures)
+        self.assertIn('release:app4-bbbb:rex timeout', failures)
+
+    def test_iso_timestamps_on_different_dates_and_with_z_or_offset_match(self):
+        a = fc.failure_key('release', None, 'ssh failed at 2026-12-17T23:59:59Z pid 12345')
+        self.assertEqual(a, fc.failure_key('release', None, 'ssh failed at 2026-12-18T00:00:05Z pid 67890'))
+        self.assertEqual(a, fc.failure_key('release', None, 'ssh failed at 2026-12-18T00:00:05+01:00 pid 67890'))
+        self.assertEqual(a, fc.failure_key('release', None, 'ssh failed at 2026-12-18t00:00:05.123z pid 67890'))
+
+    def test_a_hex_looking_word_without_a_digit_is_not_a_sha(self):
+        self.assertIn('deadbeef', fc.failure_key('release', None, 'deadbeef refused'))
+        self.assertIn('<sha>', fc.failure_key('release', None, 'at 1a2b3c4d5e6f refused'))
 
 
 class StartGate(unittest.TestCase):
@@ -432,7 +624,9 @@ class ConductorCase(unittest.TestCase):
         m.REPORTS = root / 'reports'
         m.WORKTREES = root / 'worktrees'
         m.REPO = root / 'repo'
-        for d in (m.TEAMS, m.REPORTS, m.WORKTREES, m.REPO / '.beans'):
+        m.ALERTS_DIR = root / 'alerts'
+        m.ALERTS_LOG = root / 'alerts' / 'seat-alerts.log'
+        for d in (m.TEAMS, m.REPORTS, m.WORKTREES, m.REPO / '.beans', m.ALERTS_DIR):
             d.mkdir(parents=True)
         self.calls = []
         self.status = ''
@@ -453,6 +647,14 @@ class ConductorCase(unittest.TestCase):
         m.start_team = lambda bean, ceiling_env, state: self.calls.append(('background', ['rex-team', 'start', bean]))
         m.beans_json = lambda status: [b for b in self.beans if b.get('status', 'todo') == status]
         self.team_beans = []
+        # the coder worktrees here are not git repos, so the real criticality would say critical: every bean is simple unless a test says so
+        self.criticality_reasons = []
+        self.criticality_calls = []
+        self.roster_text = ''
+        self.roster_fails = False
+        original = flp.criticality
+        flp.criticality = self.fake_criticality
+        self.addCleanup(setattr, flp, 'criticality', original)
         self.main_files = {}      # bean -> status text on origin/main (absent = not on main)
         self.main_read_fails = False
 
@@ -462,6 +664,16 @@ class ConductorCase(unittest.TestCase):
         for who in ('opus',):
             (self.m.REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md').write_text(
                 f'x\n\nREVIEWED: {approve_tip or self.tip}\nVERDICT: APPROVE\n')
+
+    def fake_criticality(self, bean, worktree, tip, checkout):
+        self.criticality_calls.append((bean, str(worktree), tip, str(checkout)))
+        if isinstance(self.criticality_reasons, Exception):
+            raise self.criticality_reasons
+        return list(self.criticality_reasons)
+
+    def receipt(self, bean, who, verdict='APPROVE', tip=None):
+        (self.m.REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md').write_text(
+            f'x\n\nREVIEWED: {tip or self.tip}\nVERDICT: {verdict}\n')
 
     def fake_run(self, argv, timeout=120, check=True, cwd=None):
         self.calls.append(('run', list(argv)))
@@ -486,6 +698,10 @@ class ConductorCase(unittest.TestCase):
             return done(0, self.status)
         if command.startswith('ps -eo'):
             return done(0, self.ps)
+        if 'FLEET_ROSTER' in command:
+            if self.roster_fails:
+                raise RuntimeError('ssh exited 255')
+            return done(0, self.roster_text)
         if 'tail -n' in command:
             for bean, text in self.logs.items():
                 if bean in command:
@@ -716,6 +932,468 @@ class LandWiring(ConductorCase):
         self.assertIn('needs 1301', (self.m.TEAMS / self.BEAN / 'lander-notice.md').read_text())
 
 
+class AlertOutbox(unittest.TestCase):
+    def test_enqueue_is_idempotent_per_key(self):
+        state = {}
+        fc.enqueue_alert(state, 'k1', 'app4-aaaa', 'lander_refused', 'line1')
+        fc.enqueue_alert(state, 'k1', 'app4-aaaa', 'lander_refused', 'line2')
+        self.assertEqual(len(state['alert_outbox']), 1)
+
+    def test_a_sent_key_is_never_queued_again(self):
+        state = {'alert_sent': ['k1']}
+        fc.enqueue_alert(state, 'k1', 'app4-aaaa', 'lander_refused', 'line1')
+        self.assertEqual(state.get('alert_outbox', []), [])
+
+    def test_a_new_tip_is_a_new_alert(self):
+        state = {}
+        fc.enqueue_alert(state, 'refused:app4-aaaa:aaaaaaaaaa', 'app4-aaaa', 'lander_refused', 'line1')
+        fc.enqueue_alert(state, 'refused:app4-aaaa:bbbbbbbbbb', 'app4-aaaa', 'lander_refused', 'line2')
+        self.assertEqual(len(state['alert_outbox']), 2)
+
+    def test_the_sent_list_is_capped_at_500_newest_last(self):
+        state = {'alert_outbox': [{'key': f'k{i}', 'bean': 'b', 'kind': 'k', 'line': 'l'} for i in range(600)]}
+        fc.drain_outbox(state, lambda entry: None)
+        self.assertEqual(len(state['alert_sent']), 500)
+        self.assertEqual(state['alert_sent'][-1], 'k599')
+
+    def test_drain_removes_only_what_was_written(self):
+        state = {'alert_outbox': [{'key': 'k1', 'bean': 'b', 'kind': 'k', 'line': 'l1'},
+                                  {'key': 'k2', 'bean': 'b', 'kind': 'k', 'line': 'l2'}]}
+
+        def write(entry):
+            if entry['key'] == 'k1':
+                raise OSError('no write')
+
+        delivered = fc.drain_outbox(state, write)
+        self.assertEqual([e['key'] for e in delivered], ['k2'])
+        self.assertEqual([e['key'] for e in state['alert_outbox']], ['k1'])
+        self.assertEqual(state['alert_sent'], ['k2'])
+        json.dumps(state)
+
+    def test_state_with_outbox_survives_save_and_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = {}
+            fc.enqueue_alert(state, 'k1', None, 'repeat_failure', 'line1')
+            fc.save_state(Path(d) / 's.json', state)
+            self.assertEqual(fc.load_state(Path(d) / 's.json')['alert_outbox'][0]['key'], 'k1')
+
+    def test_a_state_file_from_before_this_change_takes_alerts_and_failures(self):
+        state = {'registered': {}, 'spent': {}}
+        fc.note_failure(state, 'release', None, 'x')
+        fc.enqueue_alert(state, 'k', None, 'repeat_failure', 'l')
+        self.assertEqual(len(state['failures']), 1)
+        self.assertEqual(len(state['alert_outbox']), 1)
+
+
+class ReviewerWiring(ConductorCase):
+    """land() reads all four receipts, decides through fc.admission with the real criticality/roster wiring (app4-qpbi)."""
+    A, B = 'app4-aaaa', 'app4-bbbb'
+    ROSTER = 'export FLEET_ROSTER="factory-opus-reviewer:claude factory-carbon-reviewer:agy"\n'
+
+    def team(self, bean, **verdicts):
+        """A team whose reviewers wrote exactly these receipts (add_team's default Opus receipt is removed)."""
+        self.add_team(bean)
+        (self.m.REPORTS / f'factory-opus-reviewer-review-{bean}-by-codex-coder.md').unlink()
+        for who, verdict in verdicts.items():
+            self.receipt(bean, who, verdict)
+
+    def registered_beans(self):
+        return [c[1][1] for c in self.factory_land_calls()]
+
+    def test_a_simple_bean_with_only_a_light_receipt_is_registered(self):
+        self.team(self.A, light='APPROVE')
+        self.step()
+        self.assertEqual(self.registered_beans(), [self.A])
+        self.assertEqual(self.state()['registered'][self.A]['tip'], T1)
+
+    def test_a_critical_bean_with_only_a_light_receipt_is_not_registered(self):
+        self.criticality_reasons = ['fleet_control']
+        self.team(self.A, light='APPROVE')
+        self.step()
+        self.assertEqual(self.factory_land_calls(), [])
+
+    def test_a_critical_bean_with_only_opus_is_not_registered_and_with_opus_plus_sol_or_carbon_is(self):
+        self.criticality_reasons = ['migration_or_schema']
+        cases = (({'opus': 'APPROVE'}, 0), ({'sol': 'APPROVE', 'carbon': 'APPROVE'}, 0),
+                 ({'opus': 'APPROVE', 'sol': 'APPROVE'}, 1), ({'opus': 'APPROVE', 'carbon': 'APPROVE'}, 1))
+        for n, (verdicts, expected) in enumerate(cases):
+            with self.subTest(verdicts=verdicts):
+                self.team_beans.clear()
+                self.calls.clear()
+                self.seed({})
+                self.team(f'app4-c00{n}', **verdicts)
+                self.step()
+                self.assertEqual(len(self.factory_land_calls()), expected)
+
+    def test_criticality_is_asked_about_the_first_coder_worktree_and_the_conductor_checkout(self):
+        self.team(self.A, opus='APPROVE')
+        self.step()
+        self.assertEqual(self.criticality_calls, [(self.A, str(self.m.WORKTREES / f'{self.A}-coder-x'), T1, str(self.m.REPO))])
+
+    def test_a_crashing_criticality_counts_as_critical_never_as_simple(self):
+        self.criticality_reasons = RuntimeError('helper crashed')
+        self.team(self.A, opus='APPROVE')
+        self.step()
+        self.assertEqual(self.factory_land_calls(), [])
+        self.assertIn('treating it as critical', self.m.LOG.read_text())
+
+    def test_criticality_is_not_read_when_nothing_can_register(self):
+        self.team(self.A, opus='APPROVE')
+        self.seed({self.A: {'tip': T1, 'at': self.m.fc.now()}})
+        self.status = status_with(ready=f'  {self.A}--1b9d fleet/rex-codex-coder-aaaa@{T1[:9]} bean={self.A}\n')
+        self.step()
+        self.assertEqual(self.criticality_calls, [])
+
+    def test_a_changes_receipt_blocks_whoever_wrote_it(self):
+        self.team(self.A, opus='APPROVE', light='CHANGES')
+        self.step()
+        self.assertEqual(self.factory_land_calls(), [])
+
+    def test_carbon_alone_on_a_simple_bean_registers_only_when_the_lander_rosters_carbon(self):
+        self.team(self.A, carbon='APPROVE')
+        self.step()
+        self.assertEqual(self.factory_land_calls(), [])
+        self.roster_text = self.ROSTER
+        self.step()
+        self.assertEqual(self.registered_beans(), [self.A])
+
+    def test_the_roster_is_read_over_ssh_with_the_sed_command_that_prints_the_line(self):
+        self.team(self.A, carbon='APPROVE')
+        self.roster_text = self.ROSTER
+        self.step()
+        commands = [c[1] for c in self.calls if c[0] == 'ssh' and 'FLEET_ROSTER' in c[1]]
+        self.assertEqual(commands, [flp.ROSTER_REMOTE_COMMAND])
+        self.assertEqual(flp.ROSTER_REMOTE_COMMAND, "sed -n '/^\\(export \\)\\{0,1\\}FLEET_ROSTER=/p' ~/.config/rex-fleet/env")
+
+    def test_the_roster_is_not_read_when_the_answer_does_not_depend_on_it(self):
+        self.team(self.A, opus='APPROVE')
+        self.step()
+        self.assertEqual([c for c in self.calls if c[0] == 'ssh' and 'FLEET_ROSTER' in c[1]], [])
+
+    def test_an_unreadable_roster_is_a_notice_not_ready_not_spent_and_the_next_bean_goes_on(self):
+        self.roster_fails = True
+        self.team(self.A, carbon='APPROVE')
+        self.team(self.B, opus='APPROVE')
+        self.step()
+        self.assertEqual(self.registered_beans(), [self.B])
+        self.assertIn('roster', (self.m.TEAMS / self.A / 'lander-notice.md').read_text())
+        self.assertNotIn(self.A, self.state().get('spent', {}))
+        self.assertNotIn(self.A, self.state()['registered'])
+
+    def test_a_roster_line_that_cannot_be_parsed_is_an_unreadable_roster_not_a_no(self):
+        self.roster_text = 'FLEET_ROSTER="factory-carbon-reviewer:agy\n'
+        self.team(self.A, carbon='APPROVE')
+        self.step()
+        self.assertEqual(self.factory_land_calls(), [])
+        self.assertTrue((self.m.TEAMS / self.A / 'lander-notice.md').exists())
+
+    def test_a_failing_notice_write_is_logged_and_the_next_bean_is_still_considered(self):
+        self.roster_fails = True
+        self.team(self.A, carbon='APPROVE')
+        self.team(self.B, opus='APPROVE')
+        self.m.TEAMS.rmdir()
+        self.m.TEAMS.write_text('a file where the teams directory should be')
+        self.step()
+        self.assertEqual(self.registered_beans(), [self.B])
+        self.assertIn('could not write lander-notice.md', self.m.LOG.read_text())
+
+    def test_a_failing_notice_write_does_not_abort_a_transient_failure_pass_either(self):
+        self.land_rc = 28
+        self.land_err = 'admission helper failed'
+        self.team(self.A, opus='APPROVE')
+        self.team(self.B, opus='APPROVE')
+        self.m.TEAMS.rmdir()
+        self.m.TEAMS.write_text('a file where the teams directory should be')
+        self.step()
+        self.assertEqual(self.registered_beans(), [self.A, self.B])
+
+    def test_the_old_needed_reviewers_helper_is_gone(self):
+        self.assertFalse(hasattr(self.m, 'needed_reviewers'))
+
+
+class AdmitDecision(unittest.TestCase):
+    """flp.admit: the decision factory-land runs, with unreadable diffs and beans and the refusal text."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.reports = Path(tmp.name)
+        self.reasons = []
+        original = flp.criticality
+        flp.criticality = lambda *a: list(self.reasons)
+        self.addCleanup(setattr, flp, 'criticality', original)
+
+    def receipt(self, who, verdict='APPROVE', tip=TIP):
+        (self.reports / f'factory-{who}-reviewer-review-app4-x-by-codex-coder.md').write_text(f'x\n\nREVIEWED: {tip}\nVERDICT: {verdict}\n')
+
+    def admit(self, roster='', *, critical_called=None):
+        return flp.admit(str(self.reports), '/wt', TIP, 'app4-x', '/co', lambda: roster)
+
+    def test_an_unreadable_diff_or_bean_that_blocks_admission_raises_so_the_caller_exits_2(self):
+        for reason in ('unreadable_diff', 'unreadable_bean'):
+            with self.subTest(reason=reason):
+                self.reasons = [reason]
+                self.receipt('opus')
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.admit()
+
+    def test_an_unreadable_diff_does_not_block_what_opus_and_sol_already_admit(self):
+        self.reasons = ['unreadable_diff']
+        self.receipt('opus')
+        self.receipt('sol')
+        self.assertEqual(self.admit()[0], 'ADMIT')
+
+    def test_a_genuinely_critical_refusal_is_a_refusal_not_an_error_and_names_the_reasons(self):
+        self.reasons = ['migration_or_schema']
+        self.receipt('opus')
+        kind, message = self.admit()
+        self.assertEqual(kind, 'REFUSE')
+        self.assertIn('critical bean (migration_or_schema)', message)
+
+    def test_a_light_receipt_is_listed_only_for_a_simple_bean(self):
+        self.receipt('light')
+        self.assertEqual(self.admit()[0], 'ADMIT')
+        self.reasons = ['money']
+        self.assertEqual(self.admit()[0], 'REFUSE')
+
+    def test_a_roster_failure_propagates_and_is_asked_once(self):
+        self.receipt('carbon')
+        asked = []
+
+        def roster():
+            asked.append(1)
+            raise ValueError('ssh died')
+        with self.assertRaisesRegex(ValueError, 'ssh died'):
+            flp.admit(str(self.reports), '/wt', TIP, 'app4-x', '/co', roster)
+        self.assertEqual(asked, [1])
+
+    def test_an_unreadable_receipt_is_an_error_not_an_absent_one(self):
+        (self.reports / 'factory-opus-reviewer-review-app4-x-by-codex-coder.md').mkdir()
+        with self.assertRaises(OSError):
+            self.admit()
+
+
+class LandAndConductorDecideTheSame(ConductorCase):
+    """factory-land's `admit` (flp.admit, the function the script runs) and the conductor's land() (the real wiring, receipts
+    read from the same directory) over every combination of the four reviewers, so neither can drift (app4-qpbi)."""
+    BEAN = 'app4-aaaa'
+    STATES = ('APPROVE', 'CHANGES', 'stale', None)
+
+    def write(self, who, state):
+        path = self.m.REPORTS / f'factory-{who}-reviewer-review-{self.BEAN}-by-codex-coder.md'
+        if state is None:
+            path.unlink(missing_ok=True)
+        else:
+            tip = 'd' * 40 if state == 'stale' else self.tip
+            verdict = 'CHANGES' if state == 'CHANGES' else 'APPROVE'
+            path.write_text(f'x\n\nREVIEWED: {tip}\nVERDICT: {verdict}\n')
+
+    def test_every_combination(self):
+        import itertools
+        self.add_team(self.BEAN)
+        checked = admitted = 0
+        for states in itertools.product(self.STATES, repeat=4):
+            for critical, rostered in itertools.product((False, True), repeat=2):
+                self.criticality_reasons = ['migration_or_schema'] if critical else []
+                self.roster_text = 'FLEET_ROSTER="factory-carbon-reviewer:agy"\n' if rostered else 'FLEET_ROSTER="factory-opus-reviewer:claude"\n'
+                for who, state in zip(fc.REVIEWERS, states):
+                    self.write(who, state)
+                kind, detail = flp.admit(str(self.m.REPORTS), str(self.m.WORKTREES / f'{self.BEAN}-coder-x'), self.tip, self.BEAN,
+                                         str(self.m.REPO), lambda: self.roster_text)
+                self.calls.clear()
+                self.seed({})
+                self.step()
+                conductor = len(self.factory_land_calls()) == 1
+                self.assertEqual(kind == 'ADMIT', conductor, (states, critical, rostered, kind, detail))
+                checked += 1
+                admitted += conductor
+        self.assertEqual(checked, 1024)
+        self.assertTrue(0 < admitted < checked)
+
+
+class AlertWiring(ConductorCase):
+    BEAN = 'app4-aaaa'
+    log_mtime = None
+
+    def registered(self, tip=T1, age=OLD_AGE):
+        return {self.BEAN: {'tip': tip, 'at': self.m.fc.now() - age}}
+
+    def alerts(self):
+        return self.m.ALERTS_LOG.read_text().splitlines() if self.m.ALERTS_LOG.exists() else []
+
+    def drain(self):
+        state = self.m.fc.load_state(self.m.STATE)
+        self.m.fc.drain_outbox(state, self.m.write_alert)
+        self.m.fc.save_state(self.m.STATE, state)
+
+    def refused_setup(self, age=OLD_AGE, mtime_offset=0):
+        self.add_team(self.BEAN)
+        self.seed(self.registered(age=age))
+        self.logs[self.BEAN] = REFUSAL
+        self.log_mtime = self.m.fc.now() + mtime_offset
+        self.status = status_with()
+        self.ps = f'bash fleet-land.sh {self.BEAN}' if age < 900 else ''
+
+    def fake_ssh(self, command, timeout=60):
+        result = super().fake_ssh(command, timeout)
+        if 'tail -n' in command and self.log_mtime is not None and result.stdout:
+            result.stdout = f'MTIME {self.log_mtime}\n{result.stdout}'
+        return result
+
+    def test_a_refused_registration_writes_one_alert_line(self):
+        self.refused_setup()
+        self.step()
+        state = self.state()
+        self.assertEqual(state['spent'], {self.BEAN: [T1]})
+        self.assertEqual([e['kind'] for e in state['alert_outbox']], ['lander_refused'])  # saved with the spent tip
+        self.drain()
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertRegex(self.alerts()[0], rf'Z {self.BEAN} lander_refused REFUSED READY')
+        self.step()
+        self.drain()
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_a_refusal_on_a_young_registration_is_read_at_once(self):
+        self.refused_setup(age=YOUNG)
+        self.step()
+        self.assertEqual(self.state()['spent'], {self.BEAN: [T1]})
+
+    def test_a_gating_registration_writes_no_alert(self):
+        self.refused_setup()
+        self.status = status_with(gating=f'  {self.BEAN}--1b9d fleet/rex-codex-coder-aaaa@{T1[:9]} bean={self.BEAN}\n')
+        self.step()
+        self.drain()
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(self.state().get('spent'), {})
+
+    def test_a_stale_log_from_an_older_tip_is_ignored(self):
+        self.refused_setup(age=YOUNG, mtime_offset=-3 * 3600)
+        self.step()
+        self.drain()
+        self.assertEqual(self.alerts(), [])
+        self.assertIn(self.BEAN, self.state()['registered'])
+
+    def test_a_dropped_registration_alerts_as_dropped(self):
+        self.add_team(self.BEAN)
+        self.seed(self.registered())
+        self.status = status_with(dropped=f'  {self.BEAN}--1b9d fleet/rex-codex-coder-aaaa@{T1[:9]} cannot compose\n')
+        self.step()
+        self.drain()
+        self.assertRegex(self.alerts()[0], rf' {self.BEAN} lander_dropped dropped by the lander')
+
+    def test_a_malformed_log_header_changes_nothing_and_is_an_error(self):
+        self.refused_setup()
+        self.logs[self.BEAN] = 'MTIME oops\n' + REFUSAL
+        self.log_mtime = None
+        before = self.m.STATE.read_bytes()
+        self.step()
+        self.assertEqual(self.m.STATE.read_bytes(), before)
+        self.assertIn('land failed', self.m.LOG.read_text())
+
+    def test_a_factory_land_refusal_exit_alerts_once(self):
+        self.add_team(self.BEAN)
+        self.seed({})
+        self.land_rc = 15
+        self.land_err = 'factory-land: stacked'
+        self.step()
+        self.drain()
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn('lander_refused factory-land: stacked', self.alerts()[0])
+        self.step()
+        self.drain()
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_an_alert_write_failure_is_retried_and_written_once(self):
+        self.refused_setup()
+        good_dir, good_log = self.m.ALERTS_DIR, self.m.ALERTS_LOG
+        blocker = good_dir.parent / 'blocker'
+        blocker.write_text('a file where the directory should be')
+        self.m.ALERTS_DIR, self.m.ALERTS_LOG = blocker, blocker / 'seat-alerts.log'
+        self.step()
+        self.drain()
+        state = self.state()
+        self.assertEqual(len(state['alert_outbox']), 1)
+        self.assertEqual(state.get('alert_sent', []), [])
+        self.m.ALERTS_DIR, self.m.ALERTS_LOG = good_dir, good_log
+        self.drain()
+        self.drain()
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.state()['alert_outbox'], [])
+
+    def run_failing(self, state, name='release', times=1):
+        def boom():
+            raise RuntimeError('rex timeout')
+        for _ in range(times):
+            with self.assertRaises(RuntimeError):
+                self.m.fc.run_step(state, name, boom)
+
+    def lines_after(self, state):
+        self.m.fc.drain_outbox(state, self.m.write_alert)
+        return [l for l in self.alerts() if 'repeat_failure' in l]
+
+    def test_ten_failed_release_steps_write_exactly_one_alert_line(self):
+        state = {}
+        self.run_failing(state, times=9)
+        self.assertEqual(self.lines_after(state), [])
+        self.run_failing(state)
+        self.assertEqual(len(self.lines_after(state)), 1)
+        self.assertRegex(self.alerts()[0], r'Z - repeat_failure release:-:rex timeout x10')
+        self.run_failing(state, times=9)
+        self.assertEqual(len(self.lines_after(state)), 1)
+        self.run_failing(state)
+        self.assertEqual(len(self.lines_after(state)), 2)
+
+    def test_ten_failures_then_a_success_then_ten_failures_alert_twice(self):
+        state = {}
+        clock = [1_000_000]
+        original_now = self.m.fc.now
+        self.m.fc.now = lambda: clock[0]
+        self.addCleanup(lambda: setattr(self.m.fc, 'now', original_now))
+        self.run_failing(state, times=10)
+        self.assertEqual(len(self.lines_after(state)), 1)
+        self.m.fc.run_step(state, 'release', lambda: 'ok')
+        clock[0] += 60
+        self.run_failing(state, times=10)
+        self.assertEqual(len(self.lines_after(state)), 2)
+
+    def test_an_ssh_failure_reading_the_lander_is_counted_once_as_land(self):
+        self.add_team(self.BEAN)
+        self.seed(self.registered())
+        self.raise_on_status = True
+        state = self.m.fc.load_state(self.m.STATE)
+        before = json.dumps(state, sort_keys=True)
+        self.run_failing_land(state)
+        self.assertEqual(json.dumps({k: v for k, v in state.items() if k != 'failures'}, sort_keys=True), before)
+        self.assertEqual({k: v['count'] for k, v in state['failures'].items()}, {'land:-:ssh exited <n>': 1})
+
+    def run_failing_land(self, state):
+        with self.assertRaises(RuntimeError):
+            self.m.fc.run_step(state, 'land', lambda: self.m.land([], state))
+
+    def test_ten_transient_registration_failures_alert_once(self):
+        self.add_team(self.BEAN)
+        self.seed({})
+        self.land_rc = 20
+        self.land_err = 'git fetch origin main failed'
+        for _ in range(9):
+            self.step()
+        self.assertEqual(self.state().get('alert_outbox', []), [])
+        self.step()
+        self.assertEqual([e['kind'] for e in self.state()['alert_outbox']], ['repeat_failure'])
+        self.land_rc = 0
+        self.step()
+        self.assertEqual(self.state()['failures'], {})
+
+    def test_reconcile_starts_counts_a_dead_start_and_resets_on_a_team(self):
+        self.m.pid_alive = lambda pid: False
+        state = {'starting': {'app4-aaaa': {'at': 1, 'pid': 11}, 'app4-bbbb': {'at': 2, 'pid': 12}}}
+        self.team_beans = ['app4-bbbb']
+        self.m.fc.note_failure(state, 'start', 'app4-bbbb', 'rex-team start exited without a team')
+        self.m.reconcile_starts(state)
+        self.assertEqual({k: v['count'] for k, v in state['failures'].items()}, {'start:app4-aaaa:rex-team start exited without a team': 1})
+        self.assertEqual(state['starting'], {})
+
+
 class StartGateWiring(ConductorCase):
     def write_local(self, bean, status):
         (self.m.REPO / '.beans' / f'{bean}--x.md').write_text(f'---\n# {bean}\nstatus: {status}\n---\n')
@@ -774,6 +1452,32 @@ class StartGateWiring(ConductorCase):
         self.m.keepfull([])
         self.assertEqual(self.started(), ['app4-bbbb'])
 
+    def test_a_skipped_bean_leaves_the_failure_ledger(self):
+        self.write_local('app4-aaaa', 'todo')
+        self.main_files = {'app4-aaaa': '---\nstatus: completed\n---\n'}
+        self.m.QUEUE.write_text('app4-aaaa\n')
+        state = {'start_failures': {'app4-aaaa': {'count': 2, 'alerted': True}, 'app4-keep': {'count': 1, 'alerted': False}}}
+        self.m.keepfull([], None, state)
+        self.assertEqual(state['start_failures'], {'app4-keep': {'count': 1, 'alerted': False}})
+
+    def test_the_local_copy_line_is_not_logged_when_the_ceiling_blocks_the_start(self):
+        self.write_local('app4-qqqq', 'todo')                       # absent on main: it would start from the local copy
+        self.team_beans = [f'app4-t{n:03d}' for n in range(10)]
+        observations = {b: {'state': 'waiting_for_foreman', 'streak': 1} for b in self.team_beans}
+        observations[self.team_beans[0]] = {'state': 'unknown', 'streak': 40, 'undecided': 30}
+        del observations[self.team_beans[1]]
+        self.m.QUEUE.write_text('app4-qqqq\n')
+        result = self.m.keepfull([], observations, {})
+        self.assertEqual(self.started(), [])
+        self.assertEqual(result, 'started nothing: team_ceiling')
+        text = self.m.LOG.read_text()
+        self.assertNotIn('starting from the local copy', text)
+        line = next(l for l in text.splitlines() if 'started nothing: team_ceiling' in l)
+        self.assertIn('working=1 non_parked=10 limit=10 queued=1', line)
+        self.assertIn('held_by=app4-t000:undecided_expired,app4-t001:unobserved,app4-t002:waiting_for_foreman', line)
+        self.assertEqual(line.count(':waiting_for_foreman'), 8)
+        self.assertEqual(self.m.QUEUE.read_text().split(), ['app4-qqqq'])
+
 
 class ProdShaCommand(unittest.TestCase):
     """Retro 2026-12-16: the newest 12 status files held no DEPLOYED_SHA (preflight runs write files without one), so the
@@ -804,6 +1508,210 @@ class ProdShaCommand(unittest.TestCase):
 
     def test_no_deployed_sha_anywhere_reads_empty_not_a_stale_guess(self):
         self.assertEqual(self.run_command({'box-release-20261216T120000Z-2.status': 'preflight ok\n'}).strip(), '')
+
+
+class Criticality(unittest.TestCase):
+    """critical_reasons (pure) and criticality() (the two bean copies, the diff)."""
+
+    def test_ordinary_code_tests_docs_and_beans_are_simple(self):
+        paths = ['frontend/src/pages/X.tsx', 'backend/src/services/pulse/a.ts', 'docs/x.md', '.beans/a.md',
+                 'backend/src/services/metaPublish/__tests__/a.test.ts']
+        self.assertEqual(fc.critical_reasons(paths, 'ordinary title', []), [])
+
+    def test_each_critical_path_kind_is_named(self):
+        cases = {'backend/src/db/migrations/123_x.sql': 'migration_or_schema', 'backend/src/services/metaPublish/run.ts': 'publish_receipt',
+                 'backend/src/middleware/requestReceipt.ts': 'publish_receipt', 'backend/src/middleware/auth.ts': 'auth_or_tenant',
+                 'backend/src/services/billing/x.ts': 'money', 'contracts/a.json': 'cross_service_contract',
+                 'tools/herdr-fleet/bin/x': 'fleet_control', 'backend/src/services/agentExecution/x.ts': 'agent_execution'}
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertIn(expected, fc.critical_reasons([path], '', []))
+
+    def test_everything_the_lander_calls_risky_is_critical(self):
+        import fleet_review_risk as frr
+        paths = ['tools/herdr-fleet/bin/x', 'backend/src/db/migrations/1_x.sql', 'backend/src/services/billing/x.ts',
+                 'backend/src/middleware/auth.ts', 'backend/src/services/agentExecution/x.ts']
+        self.assertEqual(set(frr.classify(paths)), set(frr.RULES), 'the path list must hit every lander rule')
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(set(frr.classify([path])) <= set(fc.critical_reasons([path], '', [])))
+
+    def test_a_title_tag_or_tag_makes_it_critical(self):
+        self.assertEqual(fc.critical_reasons(['frontend/src/x.ts'], '[critical] fix', []), ['title_tag'])
+        self.assertEqual(fc.critical_reasons(['frontend/src/x.ts'], 'ordinary', ['CRITICAL']), ['title_tag'])
+
+    def test_an_unreadable_diff_is_critical_and_a_title_tag_is_still_named(self):
+        self.assertEqual(fc.critical_reasons(None, '', []), ['unreadable_diff'])
+        self.assertEqual(fc.critical_reasons(None, '[critical] x', []), ['title_tag', 'unreadable_diff'])
+
+
+class CriticalityTwoCopies(unittest.TestCase):
+    """criticality() reads `beans show --json` in the checkout and in the worktree; a shim answers by the directory it runs in."""
+    BEAN = 'app4-test'
+    SHIM = r"""#!/bin/bash
+mode=$(cat "$PWD/.mode") || exit 99
+case "$mode" in
+  absent) echo '{"success": false, "error": "bean not found", "code": "NOT_FOUND"}'; exit 1;;
+  plain) echo '{"id": "app4-test", "title": "Plain", "tags": []}'; exit 0;;
+  list) echo '[{"title": "Plain", "tags": []}]'; exit 0;;
+  title_critical) echo '{"title": "[critical] Big", "tags": []}'; exit 0;;
+  tag_critical) echo '{"title": "Plain", "tags": ["critical"]}'; exit 0;;
+  fail) echo 'something broke' >&2; exit 3;;
+  fail_json) echo '{"success": false, "code": "OTHER"}'; exit 1;;
+  badjson) echo 'not json'; exit 0;;
+  notitle) echo '{"tags": []}'; exit 0;;
+esac
+exit 98
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'bin').mkdir()
+        shim = self.root / 'bin' / 'beans'
+        shim.write_text(self.SHIM)
+        shim.chmod(0o755)
+        self.checkout, self.worktree = self.root / 'checkout', self.root / 'worktree'
+        self.checkout.mkdir()
+        self.worktree.mkdir()
+        from unittest import mock
+        patched = mock.patch.dict(os.environ, {'PATH': f'{self.root / "bin"}:{os.environ["PATH"]}'})
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.paths = ['frontend/src/x.ts']
+        changed = mock.patch('fleet_review_risk.changed_paths', side_effect=lambda *a, **k: self.paths_or_raise())
+        changed.start()
+        self.addCleanup(changed.stop)
+
+    def paths_or_raise(self):
+        if isinstance(self.paths, Exception):
+            raise self.paths
+        return self.paths
+
+    def reasons(self, checkout, worktree):
+        (self.checkout / '.mode').write_text(checkout)
+        (self.worktree / '.mode').write_text(worktree)
+        return flp.criticality(self.BEAN, self.worktree, 'a' * 40, self.checkout)
+
+    def test_a_bean_in_only_one_copy_is_simple(self):
+        self.assertEqual(self.reasons('plain', 'absent'), [])
+        self.assertEqual(self.reasons('absent', 'plain'), [])
+        self.assertEqual(self.reasons('list', 'plain'), [])   # a one-item list reads like an object
+
+    def test_a_bean_in_neither_copy_is_unreadable(self):
+        self.assertEqual(self.reasons('absent', 'absent'), ['unreadable_bean'])
+
+    def test_a_critical_title_or_tag_in_either_copy_escalates_whatever_the_other_says(self):
+        for checkout, worktree in (('title_critical', 'plain'), ('plain', 'title_critical'), ('tag_critical', 'plain'),
+                                   ('plain', 'tag_critical'), ('title_critical', 'absent'), ('absent', 'tag_critical')):
+            with self.subTest(checkout=checkout, worktree=worktree):
+                self.assertEqual(self.reasons(checkout, worktree), ['title_tag'])
+
+    def test_any_other_failure_in_one_copy_is_unreadable_even_when_the_other_is_fine(self):
+        for bad in ('fail', 'fail_json', 'badjson', 'notitle'):
+            for checkout, worktree in (('plain', bad), (bad, 'plain')):
+                with self.subTest(checkout=checkout, worktree=worktree):
+                    self.assertEqual(self.reasons(checkout, worktree), ['unreadable_bean'])
+
+    def test_a_missing_beans_command_is_unreadable_not_a_crash(self):
+        os.environ['PATH'] = '/nonexistent'
+        self.assertEqual(flp.criticality(self.BEAN, self.worktree, 'a' * 40, self.checkout), ['unreadable_bean'])
+
+    def test_an_unreadable_diff_is_critical_and_the_bean_is_still_read(self):
+        self.paths = ValueError('no merge base')
+        self.assertEqual(self.reasons('title_critical', 'plain'), ['title_tag', 'unreadable_diff'])
+        self.assertEqual(self.reasons('plain', 'plain'), ['unreadable_diff'])
+
+    def test_the_diff_decides_alongside_the_title(self):
+        self.paths = ['backend/src/db/migrations/9_x.sql']
+        self.assertEqual(self.reasons('plain', 'plain'), ['migration_or_schema'])
+
+    def test_a_test_path_env_override_does_not_exist(self):
+        from unittest import mock
+        self.paths = ['backend/src/db/migrations/9_x.sql']
+        with mock.patch.dict(os.environ, {'FACTORY_TEST_CHANGED_PATHS': ''}):
+            self.assertEqual(self.reasons('plain', 'plain'), ['migration_or_schema'])
+
+    def test_the_cli_prints_the_verdict_and_exits_2_on_a_helper_failure(self):
+        script = Path(__file__).resolve().parents[1] / 'lib' / 'factory_land_policy.py'
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+        bad = subprocess.run([sys.executable, '-B', str(script), 'criticality'], capture_output=True, text=True, env=env)
+        self.assertEqual((bad.returncode, bad.stdout), (2, ''), bad.stderr)
+
+
+class Admission(unittest.TestCase):
+    """One test per row of the scratch-run table (needs-you.handled4.md) and the rules around it."""
+    ROWS = [  # n, critical, approvals, carbon rostered, admitted
+        (1, False, ('opus',), True, True), (2, False, ('carbon',), True, True), (3, False, ('sol',), True, False),
+        (4, True, ('opus', 'sol'), True, True), (5, True, ('opus', 'carbon'), True, True), (6, True, ('sol', 'carbon'), True, False),
+        (7, True, ('carbon',), True, False), (8, True, ('sol',), True, False), (9, False, ('carbon',), False, False),
+        (10, True, ('opus', 'carbon'), False, True), (11, True, ('sol', 'carbon'), False, False)]
+
+    def receipts(self, **verdicts):
+        out = {who: None for who in fc.REVIEWERS}
+        for who, verdict in verdicts.items():
+            out[who] = verdict if verdict is None or '\n' in verdict else f'x\n\nREVIEWED: {TIP}\nVERDICT: {verdict}\n'
+        return out
+
+    def decide(self, receipts, critical=False, rostered=True):
+        return fc.admission(receipts, TIP, lambda: critical, lambda: rostered)
+
+    def test_light_changes_beside_opus_and_sol_refuses(self):
+        self.assertEqual(self.decide(self.receipts(opus='APPROVE', sol='APPROVE', light='CHANGES'), True), ([], []))
+
+    def test_any_changes_refuses_whoever_wrote_it(self):
+        for who in fc.REVIEWERS:
+            with self.subTest(who=who):
+                self.assertEqual(self.decide(self.receipts(**{'opus': 'APPROVE', 'sol': 'APPROVE', who: 'CHANGES'})), ([], []))
+
+    def test_a_stale_short_or_malformed_receipt_counts_for_nothing(self):
+        for text in (f'x\n\nREVIEWED: {"b" * 40}\nVERDICT: APPROVE\n', f'x\n\nREVIEWED: {TIP[:7]}\nVERDICT: APPROVE\n', 'APPROVE\n', ''):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(self.decide(self.receipts(light=text)), ([], []))
+                needed, copy = self.decide(self.receipts(opus='APPROVE', light=text))
+                self.assertEqual((needed, copy), (['opus'], ['opus']))
+
+    def test_simple_light_only_admits_and_critical_light_only_does_not(self):
+        self.assertEqual(self.decide(self.receipts(light='APPROVE')), (['light'], ['light']))
+        self.assertEqual(self.decide(self.receipts(light='APPROVE'), True), ([], []))
+
+    def test_critical_opus_only_refuses_simple_opus_only_admits(self):
+        self.assertEqual(self.decide(self.receipts(opus='APPROVE'), True), ([], []))
+        self.assertEqual(self.decide(self.receipts(opus='APPROVE'), False), (['opus'], ['opus']))
+
+    def test_light_is_copied_beside_opus_on_a_simple_bean_and_never_on_a_critical_one(self):
+        self.assertEqual(self.decide(self.receipts(opus='APPROVE', light='APPROVE'), False), (['opus'], ['opus', 'light']))
+        self.assertEqual(self.decide(self.receipts(opus='APPROVE', sol='APPROVE', light='APPROVE'), True), (['opus', 'sol'], ['opus', 'sol']))
+
+    def test_the_callables_run_only_when_the_answer_depends_on_them(self):
+        def calls(receipts, critical=False, rostered=True):
+            seen = []
+            fc.admission(receipts, TIP, lambda: seen.append('critical') or critical, lambda: seen.append('rostered') or rostered)
+            return seen
+        self.assertEqual(calls(self.receipts(opus='APPROVE', sol='APPROVE')), [])
+        self.assertEqual(calls(self.receipts(opus='APPROVE', carbon='APPROVE')), [])
+        self.assertEqual(calls(self.receipts(sol='APPROVE')), [])
+        self.assertEqual(calls(self.receipts()), [])
+        self.assertEqual(calls(self.receipts(opus='APPROVE', sol='CHANGES')), [])
+        self.assertEqual(calls(self.receipts(opus='APPROVE')), ['critical'])
+        self.assertEqual(calls(self.receipts(light='APPROVE', carbon='APPROVE')), ['critical'])
+        self.assertEqual(calls(self.receipts(carbon='APPROVE')), ['critical', 'rostered'])
+        self.assertEqual(calls(self.receipts(carbon='APPROVE'), critical=True), ['critical'])
+        self.assertEqual(calls(self.receipts(opus='APPROVE', sol='APPROVE', light='APPROVE')), ['critical'])
+
+
+def _row_test(n, critical, approvals, rostered, admitted):
+    def test(self):
+        needed, copy = self.decide(self.receipts(**{w: 'APPROVE' for w in approvals}), critical, rostered)
+        self.assertEqual(bool(needed), admitted, (needed, copy))
+        self.assertEqual(bool(copy), admitted)
+    return test
+
+
+for _row in Admission.ROWS:
+    setattr(Admission, f'test_row_{_row[0]}_{"critical" if _row[1] else "ordinary"}_{"_".join(_row[2])}_carbon_rostered_{"yes" if _row[3] else "no"}'
+            f'_{"admit" if _row[4] else "refuse"}', _row_test(*_row))
 
 
 if __name__ == '__main__':

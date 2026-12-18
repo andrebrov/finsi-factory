@@ -6,6 +6,11 @@ release main. Run by launchd every two minutes (config/dev.finsi.factory-conduct
 facts, asks the pure decision functions, performs at most one action per loop, and logs every action and every failure
 to ~/.rex-fleet/conductor.log. State lives in ~/.rex-fleet/conductor-state.json. Nothing here edits a seat's work.
 
+Restamp (app4-6e6g): after land, for each team whose coder tip moved past a standing reviewer's APPROVE (a rebase, a
+reword) and has been quiet and clean for 10 minutes, one prompt per tick goes to the first idle reviewer (rex-team review)
+asking it to compare the two tips and write its own fresh receipt, with the verdict its findings support. Recorded in the
+state only after a confirmed delivery; a CHANGES, a malformed receipt, a busy seat or a failed send sends nothing.
+
 Seat judge (app4-j19o): each tick first classifies every live team's seat (lib/factory_seat_plan.py: deterministic checks
 first, Jev jev-1.14.0 advisory only) so that only WORKING seats fill the 7 slots; idle, waiting, blocked and
 out-of-credits seats do not. Alerts go to the log and ~/.rex-fleet/alerts/seat-alerts.log, Jev calls are replayed to
@@ -26,6 +31,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'lib'))
 import factory_conductor as fc  # noqa: E402
+import factory_land_policy as flp  # noqa: E402
+import factory_restamp as frs  # noqa: E402
+import fleet_team  # noqa: E402
 import factory_seat_plan as sp  # noqa: E402
 from factory_seat_judge import judge as _judge, load_key, replay_record  # noqa: E402
 from factory_seat_ports import RealPorts, host_env_value  # noqa: E402
@@ -59,6 +67,15 @@ def log(message):
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG, 'a') as handle:
         handle.write(f'{time.strftime("%FT%TZ", time.gmtime())} {message}\n')
+
+
+def write_alert(entry):
+    """Append <UTC> <bean or -> <kind> <line> to ALERTS_LOG (mkdir first), then log it."""
+    ALERTS_DIR.mkdir(parents=True, exist_ok=True)
+    bean = entry.get('bean') or '-'
+    with open(ALERTS_LOG, 'a') as handle:
+        handle.write(f'{time.strftime("%FT%TZ", time.gmtime())} {bean} {entry["kind"]} {entry["line"]}\n')
+    log(f'alert: {bean} {entry["kind"]} {entry["line"]}')
 
 
 def run(argv, timeout=120, check=True, cwd=None):
@@ -126,7 +143,8 @@ def write_replay(calls):
 
 def seat_phase(state, key):
     """{bean: {state, streak, first_line}} for every live team; updates the judge cache and streaks in `state`."""
-    ports = RealPorts(seat_run, rex_fleet=str(HERE / 'rex-fleet'), root=REPO, default_session=default_session())
+    ports = RealPorts(seat_run, rex_fleet=str(HERE / 'rex-fleet'), root=REPO, default_session=default_session(),
+                      worktrees=WORKTREES)
     observations, calls = sp.plan_seat_states(records(), ports, lambda pane: _judge(pane, key), time.monotonic, state, str(TEAMS))
     write_replay(calls)
     return observations
@@ -159,17 +177,36 @@ def pid_alive(pid):
 
 
 def reconcile_starts(state):
-    """A detached `rex-team start` that exited without making a team record failed: its bean goes back to the queue front."""
+    """A detached `rex-team start` that exited without making a team record failed: its bean goes to the BACK of the queue
+    (so it cannot block the beans behind it), the failure is counted, and the second consecutive failure raises one alert.
+    Runs every tick, also with nothing starting: a start_failed alert whose write failed is retried here."""
     starting = state.get('starting', {})
-    if not starting:
-        return
+    team_beans = {r['bean'] for r in records()}
     alive = {entry['pid'] for entry in starting.values() if pid_alive(entry.get('pid'))}
-    requeue, state['starting'] = sp.reconcile_starting(starting, {r['bean'] for r in records()}, alive)
+    requeue, state['starting'] = sp.reconcile_starting(starting, team_beans, alive)
+    for bean in requeue:
+        fc.note_failure(state, 'start', bean, 'rex-team start exited without a team')
+    for bean in starting:
+        if bean not in requeue and bean not in state['starting']:
+            fc.note_success(state, 'start', bean)
     if requeue:
         queue = [l.strip() for l in QUEUE.read_text().splitlines() if l.strip()] if QUEUE.exists() else []
         QUEUE.parent.mkdir(parents=True, exist_ok=True)
         QUEUE.write_text('\n'.join(sp.requeued(queue, requeue)) + '\n')
-        log(f'start of {", ".join(requeue)} exited without a team: back at the front of the queue')
+        log(f'start of {", ".join(requeue)} exited without a team: back at the end of the queue')
+    state['start_failures'] = sp.update_start_failures(state.get('start_failures', {}), requeue, team_beans)
+    for alert in sp.plan_start_alerts(state['start_failures']):
+        bean, count = alert['bean'], alert['count']
+        line = f'{bean} start_failed {count} consecutive starts exited without a team (see ~/.rex-fleet/conductor-start.log)'
+        try:
+            ALERTS_DIR.mkdir(parents=True, exist_ok=True)
+            with open(ALERTS_LOG, 'a') as handle:
+                handle.write(f'{time.strftime("%FT%TZ", time.gmtime())} {line}\n')
+        except OSError as err:
+            log(f'alert delivery failed for {bean} start_failed: {err}')
+            continue
+        state['start_failures'][bean]['alerted'] = True      # before log(): the file has the line, never alert it twice
+        log(f'seat alert: {line}')
 
 
 def ceiling_env_file():
@@ -261,24 +298,48 @@ def refill_queue(lines, index=None):
     return [b for b in picked if main_bean_status(index, b) not in ('completed', 'scrapped')]
 
 
+def held_by(observations):
+    """`<bean>:<state>` for every non-parked team in bean order: its alert key from this tick's observations, or
+    `unobserved` when it has none. The conductor only reports who holds the slots; it never parks or dissolves."""
+    held = []
+    for record in sorted(records(), key=lambda r: r['bean']):
+        if record.get('parked'):
+            continue
+        seen = (observations or {}).get(record['bean'])
+        held.append(f"{record['bean']}:{sp.alert_key(seen) if seen else 'unobserved'}")
+    return ','.join(held)
+
+
+def started_nothing(code, detail=''):
+    """The one line every keepfull call that starts nothing writes, and its return value."""
+    log(f'keepfull: started nothing: {code}{" " + detail if detail else ""}')
+    return f'started nothing: {code}'
+
+
 def keepfull(lines, observations=None, state=None, ceiling_env=None):
-    """`observations` (seat states, None when gathering failed) make `live` the WORKING-seat count; None is today's count."""
+    """`observations` (seat states, None when gathering failed) make `live` the WORKING-seat count; None is today's count.
+    Every call that starts nothing logs one `started nothing: <reason>` line and returns it."""
     if running('rex-team start app4-'):
-        return 'a team start is running'
+        return started_nothing('start_running')
     live = sp.working_team_count(records(), observations)
     queue = [l.strip() for l in QUEUE.read_text().splitlines() if l.strip()] if QUEUE.exists() else []
     teams = {r['bean'] for r in records()}
     if live >= fc.MAX_TEAMS:
-        return f'full or empty (live {live})'
+        return started_nothing('working_full', f'working={live} limit={fc.MAX_TEAMS}')
     try:
         index = main_bean_index()
     except Exception as err:
         log(f'main status unavailable: {err}; starting nothing this tick')
         return 'main status unavailable'
+    failures = (state or {}).get('start_failures', {})
+    gate_skipped, local_copy_note = 0, None
     try:
-        if not queue:
-            queue = refill_queue(lines, index)[:10]
-            log(f'refilled the queue with {len(queue)} bean(s)')
+        if all(b in failures for b in queue):     # the empty queue too: failed beans go to the back, so look for others first
+            was_empty = not queue
+            fresh = [b for b in refill_queue(lines, index) if b not in queue][:10]
+            queue = fresh + queue
+            if was_empty or fresh:
+                log(f'refilled the queue with {len(fresh)} bean(s)')
         bean = None
         while True:
             bean = fc.next_to_start(live, queue, lambda b: b in teams)
@@ -288,18 +349,29 @@ def keepfull(lines, observations=None, state=None, ceiling_env=None):
             ok, why = fc.start_gate(main_status, local_bean_status(bean), bean in teams)
             if ok:
                 if main_status is None:
-                    log(f'{bean}: {why}; starting from the local copy')
+                    local_copy_note = f'{bean}: {why}; starting from the local copy'
                 break
             log(f'skipping {bean}: {why}')
             queue = [b for b in queue if b != bean]
+            gate_skipped += 1
+            if state is not None:
+                state.get('start_failures', {}).pop(bean, None)
     except Exception as err:
         log(f'main status unavailable: {err}; starting nothing this tick')
         return 'main status unavailable'
-    if bean is not None and not sp.can_start(live, fc.live_team_count(records()), bean in teams):
-        bean = None  # 10 non-parked teams is the hard stop, whatever the working count says
-    QUEUE.write_text('\n'.join(b for b in queue if b != bean) + '\n')
+    non_parked = fc.live_team_count(records())
+    blocked = bean is not None and not sp.can_start(live, non_parked, bean in teams)   # 10 non-parked teams is the hard stop
+    QUEUE.write_text('\n'.join(b for b in queue if b != bean or blocked) + '\n')
+    if blocked:
+        return started_nothing('team_ceiling', f'working={live} non_parked={non_parked} limit={sp.CEILING} '
+                                               f'queued={len(queue)} held_by={held_by(observations)}')
     if bean is None:
-        return f'full or empty (live {live})'
+        if not queue and not gate_skipped:
+            return started_nothing('queue_empty', f'working={live}')
+        return started_nothing('no_startable_bean', f'working={live} has_team={sum(1 for b in queue if b in teams)} '
+                                                   f'gate_skipped={gate_skipped}')
+    if local_copy_note:
+        log(local_copy_note)
     start_team(bean, ceiling_env, state if state is not None else {})
     return f'starting {bean} (live {live})'
 
@@ -317,9 +389,34 @@ def lander_tip_state(bean, tip):
     return fc.lander_tip_state(out, bean, tip)
 
 
-def needed_reviewers(bean):
-    reviewed = {w for w in ('opus', 'sol') if (TEAMS / bean / f'review-code-{w}-r1.md').exists()}
-    return ['opus', 'sol'] if reviewed >= {'opus', 'sol'} else ['opus']
+class RosterUnreadable(Exception):
+    """The lander's FLEET_ROSTER could not be read: not a "no", so the bean is neither ready nor spent."""
+
+
+def is_carbon_rostered():
+    """Whether the lander's roster lists factory-carbon-reviewer, read from the record that owns it (never a flag)."""
+    try:
+        return flp.carbon_rostered_from(ssh(flp.ROSTER_REMOTE_COMMAND).stdout)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
+        raise RosterUnreadable(str(err)[:300]) from err
+
+
+def critical_for(bean, worktree, tip):
+    """True when the bean is critical. Fails closed: any crash of the helper counts as critical, never as simple."""
+    try:
+        reasons = flp.criticality(bean, worktree, tip, str(REPO))
+    except Exception as err:  # noqa: BLE001 - whatever went wrong, a bean we cannot classify is critical
+        log(f'{bean}: criticality failed ({type(err).__name__}: {str(err)[:200]}); treating it as critical')
+        return True
+    return bool(reasons)
+
+
+def read_receipts(bean):
+    receipts = {}
+    for who in fc.REVIEWERS:
+        f = REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md'
+        receipts[who] = f.read_text() if f.exists() else None
+    return receipts
 
 
 def gather_lander(registered, lines):
@@ -344,9 +441,13 @@ def process_alive(ps_text, bean):
 
 
 def write_team_note(bean, name, text):
-    folder = TEAMS / bean
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / name).write_text(text)
+    """A notice for the team's folder. Best effort: a failed write is logged and never aborts the pass (it ran inside land())."""
+    try:
+        folder = TEAMS / bean
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    except OSError as err:
+        log(f'{bean}: could not write {name} ({type(err).__name__}: {str(err)[:200]}); continuing')
 
 
 def report_refusal(bean, tip, reason):
@@ -364,13 +465,18 @@ def check_registrations(registered, state, lines):
     outcomes = {}
     for bean in gathered['beans']:
         entry = registered[bean]
-        outcomes[bean] = fc.registration_outcome(gathered['status'], gathered['tails'][bean], bean, entry['tip'],
-                                                 fc.now() - entry['at'], process_alive(gathered['ps'], bean))
+        mtime, tail = fc.split_log(gathered['tails'][bean])  # a malformed header raises here, before any state changes
+        outcomes[bean] = fc.registration_outcome(gathered['status'], tail, bean, entry['tip'],
+                                                 fc.now() - entry['at'], process_alive(gathered['ps'], bean),
+                                                 log_fresh=fc.log_is_fresh(mtime, entry['at']))
     for bean, outcome in outcomes.items():
         tip = registered[bean]['tip']
         if outcome[0] == 'clear':
+            reason = outcome[1]
+            key = f'refused:{bean}:{(tip or "")[:10]}'
             fc.apply_outcome(state, bean, tip, outcome)
-            report_refusal(bean, tip, outcome[1])
+            fc.enqueue_alert(state, key, bean, fc.clear_alert_kind(reason), reason)
+            report_refusal(bean, tip, reason)
             log(f'{bean} cleared ({tip and tip[:10]}): {outcome[1]}')
         elif outcome[1]:
             write_team_note(bean, 'lander-notice.md', f'# {bean}: {outcome[1]}\n')
@@ -388,15 +494,20 @@ def land(lines, state):
         if not worktrees:
             continue
         tip = run(['git', '-C', worktrees[0], 'rev-parse', 'HEAD']).stdout.strip()
-        receipts = {}
-        for who in ('opus', 'sol'):
-            f = REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md'
-            receipts[who] = f.read_text() if f.exists() else None
+        receipts = read_receipts(bean)
         entry = registered.get(bean)
         on_main = bool(entry) and registered_on_main_for(bean, entry, lines)
         in_flight = bean in registered
         busy = lander_busy() if not on_main else False
-        action = fc.land_action(bean, tip, receipts, needed_reviewers(bean), on_main, in_flight, busy, spent=spent.get(bean, ()))
+        needed = []
+        if not (on_main or in_flight or busy or tip in spent.get(bean, ())):   # land_action would not look at receipts otherwise
+            try:
+                needed, _ = fc.admission(receipts, tip, lambda: critical_for(bean, worktrees[0], tip), is_carbon_rostered)
+            except RosterUnreadable as err:
+                write_team_note(bean, 'lander-notice.md', f'# {bean}: could not read the lander roster ({err}); not registering {tip} yet, will retry\n')
+                log(f'{bean}: lander roster unreadable, not ready and not spent: {err}')
+                continue
+        action = fc.land_action(bean, tip, receipts, needed, on_main, in_flight, busy, spent=spent.get(bean, ()))
         if action == 'dissolve':
             background([str(HERE / 'rex-team'), 'dissolve', bean, '--abandon'], 'conductor-dissolve')
             registered.pop(bean, None)
@@ -414,25 +525,116 @@ def land(lines, state):
             try:
                 done = run([str(HERE / 'factory-land'), bean, tip], timeout=600, check=False)
             except Exception as err:  # a timeout or a failed launch: nothing was confirmed, keep the tip for a retry, go on to the next bean
+                fc.note_failure(state, 'register', bean, str(err))
                 write_team_note(bean, 'lander-notice.md', f'# {bean}: registration of {tip} did not finish ({type(err).__name__}: timed out or failed to launch; will retry)\n')
                 log(f'{bean} registration timed out or failed to launch (will retry, tip not spent): {type(err).__name__}: {str(err)[:200]}')
                 continue
             if done.returncode == 0:
+                fc.note_success(state, 'register', bean)
                 registered[bean] = {'tip': tip, 'at': fc.now()}
                 log(f'{bean} registered at {tip[:10]}: {done.stdout.strip()[-120:]}')
                 return f'registered {bean}'
             if fc.is_refusal_exit(done.returncode):
                 reason = done.stderr.strip()[-1500:] or f'factory-land refused with exit {done.returncode}'
                 fc.apply_outcome(state, bean, tip, ('clear', reason))
+                key = f'refused:{bean}:{(tip or "")[:10]}'
+                fc.enqueue_alert(state, key, bean, 'lander_refused', reason)
                 report_refusal(bean, tip, reason)
                 log(f'{bean} refused by factory-land rc={done.returncode} at {tip[:10]}: {reason[:300]}')
                 continue
             # transient: retried on a later tick, but it must not block the beans behind it
             reason = done.stderr.strip()[-600:] or f'factory-land exited {done.returncode}'
+            fc.note_failure(state, 'register', bean, reason)
             write_team_note(bean, 'lander-notice.md', f'# {bean}: registration of {tip} failed (exit {done.returncode}, will retry)\n\n{reason}\n')
             log(f'{bean} registration failed (transient, will retry) rc={done.returncode}: {reason[:300]}')
             continue
     return 'nothing to land'
+
+
+# --- restamp (app4-6e6g) ----------------------------------------------------------------------------------------
+
+def reviewer_seat_states():
+    """{seat: state} of the standing reviewers from rex-fleet status; {} when anything is unreadable (nobody is idle then)."""
+    try:
+        roster = host_env_value(HOST_ENV_SRC.read_text(), 'FLEET_ROSTER')
+    except OSError:
+        roster = None
+    if not roster:
+        log('restamp: FLEET_ROSTER is unreadable; sending nothing this tick')
+        return {}
+    try:
+        done = seat_run([str(HERE / 'rex-fleet'), 'status'],
+                        extra_env={'REX_FLEET': roster, 'REX_FLEET_SESSION': default_session(), 'FLEET_ROOT': str(REPO)})
+    except (subprocess.SubprocessError, OSError) as err:
+        log(f'restamp: reviewer status failed ({type(err).__name__}); sending nothing this tick')
+        return {}
+    if done.returncode != 0:
+        log(f'restamp: reviewer status exited {done.returncode}; sending nothing this tick')
+        return {}
+    states = {}
+    for line in done.stdout.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 3:
+            states[cols[0]] = cols[2]
+    return states
+
+
+def restamp(lines, state):
+    """At most one restamp prompt per tick; see the module docstring. Nothing is recorded unless the send was confirmed."""
+    registered = state.get('registered') or {}
+    seats = None
+    for rec in records():
+        bean = rec['bean']
+        worktrees = glob.glob(str(WORKTREES / f'{bean}-coder-*'))
+        if not worktrees or bean in registered:
+            continue
+        wt = worktrees[0]
+        try:
+            tip = run(['git', '-C', wt, 'rev-parse', 'HEAD']).stdout.strip()
+            if tip in (state.get('spent') or {}).get(bean, ()):
+                continue
+            ancestor = run(['git', '-C', wt, 'merge-base', '--is-ancestor', tip, 'origin/main'], check=False).returncode
+            if ancestor == 0:
+                continue
+            if ancestor != 1:
+                log(f'restamp {bean}: merge-base exited {ancestor}; skipping')
+                continue
+            clean = not run(['git', '-C', wt, 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
+            committed = int(run(['git', '-C', wt, 'log', '-1', '--format=%ct', 'HEAD']).stdout.strip())
+        except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as err:
+            log(f'restamp {bean}: git failed ({type(err).__name__}: {str(err)[:200]}); skipping')
+            continue
+        all_receipts = read_receipts(bean)
+        receipts = {who: all_receipts[who] for who in frs.WHO}
+        sent = (state.get('restamped') or {}).get(bean, {})
+        due = frs.restamp_due(receipts, tip, fc.now() - committed, clean, sent)
+        if not due:
+            continue
+        if seats is None:
+            seats = reviewer_seat_states()
+        who = next((w for w in due if seats.get(f'factory-{w}-reviewer') in ('idle', 'done')), None)
+        if who is None:
+            continue
+        old = frs.receipt_stamp(receipts[who])[0]
+        short = tip[:10]
+        folder = TEAMS / bean
+        receipt_file = REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md'
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            prompt = folder / f'prompt-restamp-{who}-{short}.md'
+            prompt.write_text(fleet_team.render_prompt('08-restamp', bean=bean, who=who, old_tip=old, tip=tip,
+                                                       receipt=receipt_file, done_file=folder / f'restamp-{who}-{short}.done'))
+            done = run([str(HERE / 'rex-team'), 'review', f'factory-{who}-reviewer', str(prompt)], timeout=300, check=False)
+        except (subprocess.SubprocessError, OSError, fleet_team.TeamError) as err:
+            log(f'restamp {bean} {who}: not delivered ({type(err).__name__}: {str(err)[:200]}); will retry')
+            continue
+        if done.returncode != 0:
+            log(f'restamp {bean} {who}: rex-team review exited {done.returncode}: {done.stderr.strip()[-200:]}; will retry')
+            continue
+        state.setdefault('restamped', {}).setdefault(bean, {})[who] = tip
+        log(f'restamp {bean} {who} {old[:10]} -> {short} (tip committed {time.strftime("%FT%TZ", time.gmtime(committed))})')
+        return f'restamp {bean} {who}'
+    return 'nothing to restamp'
 
 
 # --- release ----------------------------------------------------------------------------------------------------
@@ -537,6 +739,7 @@ def tick():
     except Exception as err:
         log(f'git fetch failed: {err}')
         return 'fetch failed'
+    fc.drain_outbox(state, write_alert)  # drain at the start of each tick (after fetch, before seat phase)
     key = load_key(KEY_FILE)  # once per tick, into a local; never into ENV, state, log or argv
     try:
         reconcile_starts(state)
@@ -560,13 +763,15 @@ def tick():
         ceiling_env = None
     fc.save_state(STATE, state)
     for name, step in (('keepfull', lambda: keepfull(lines, observations, state, ceiling_env)), ('land', lambda: land(lines, state)),
-                       ('release', lambda: release(lines, state))):
+                       ('restamp', lambda: restamp(lines, state)), ('release', lambda: release(lines, state))):
         try:
-            results[name] = step()
+            results[name] = fc.run_step(state, name, step)
         except Exception as err:
             log(f'{name} failed: {err}\n{traceback.format_exc()[-600:]}')
             results[name] = f'failed: {err}'
         fc.save_state(STATE, state)
+    fc.drain_outbox(state, write_alert)  # drain at the end of tick before the final save
+    fc.save_state(STATE, state)
     return json.dumps(results)
 
 
