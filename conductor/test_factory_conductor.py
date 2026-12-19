@@ -585,6 +585,57 @@ class StartGate(unittest.TestCase):
         self.assertFalse(fc.start_gate(None, None, False)[0])
 
 
+class PickRegistration(unittest.TestCase):
+    """app4-6ybm U1.2: which ready bean starts next."""
+    def cand(self, bean, ready_at, tip=T1, **extra):
+        return dict({'bean': bean, 'tip': tip, 'ready_at': ready_at}, **extra)
+
+    def test_pick_registration_takes_the_oldest_ready_receipt(self):
+        picked = fc.pick_registration([self.cand('app4-bbbb', 300), self.cand('app4-cccc', 100), self.cand('app4-aaaa', 200)])
+        self.assertEqual(picked, ('app4-cccc', T1))
+
+    def test_pick_registration_breaks_ties_by_bean_id(self):
+        self.assertEqual(fc.pick_registration([self.cand('app4-bbbb', 100), self.cand('app4-aaaa', 100)])[0], 'app4-aaaa')
+
+    def test_pick_registration_empty_is_none(self):
+        self.assertIsNone(fc.pick_registration([]))
+
+    def test_a_transiently_failed_bean_goes_behind_the_others_until_its_backoff_ends(self):
+        old_failed = self.cand('app4-aaaa', 100, retry_at=1000)
+        newer = self.cand('app4-bbbb', 500)
+        self.assertEqual([c['bean'] for c in fc.order_registrations([old_failed, newer], now=500)], ['app4-bbbb', 'app4-aaaa'])
+        self.assertEqual([c['bean'] for c in fc.order_registrations([old_failed, newer], now=1000)], ['app4-aaaa', 'app4-bbbb'])
+        self.assertEqual(fc.pick_registration([old_failed], now=500), ('app4-aaaa', T1))     # alone, it is still retried
+
+    def test_order_registrations_is_the_whole_iteration_order(self):
+        order = fc.order_registrations([self.cand('app4-cccc', 300), self.cand('app4-aaaa', 100), self.cand('app4-bbbb', 200)])
+        self.assertEqual([c['bean'] for c in order], ['app4-aaaa', 'app4-bbbb', 'app4-cccc'])
+
+
+class ReapDecision(unittest.TestCase):
+    """app4-6ybm U1.5: what a launch entry means this tick."""
+    ENTRY = {'tip': T1, 'at': 1000, 'pid': 5}
+
+    def test_an_rc_file_wins_over_everything(self):
+        self.assertEqual(fc.reap_decision(self.ENTRY, 1010, '0\n', True), ('exit', 0))
+        self.assertEqual(fc.reap_decision(self.ENTRY, 99999, '27\n', True), ('exit', 27))
+        self.assertEqual(fc.reap_decision(self.ENTRY, 1010, '11', False), ('exit', 11))
+
+    def test_an_unparseable_rc_is_transient(self):
+        for text in ('', 'abc', '1 2', '-'):
+            self.assertEqual(fc.reap_decision(self.ENTRY, 1010, text, True)[0], 'transient', text)
+
+    def test_no_rc_and_a_dead_launcher_is_transient(self):
+        self.assertEqual(fc.reap_decision(self.ENTRY, 1010, None, False)[0], 'transient')
+
+    def test_no_rc_and_a_live_launcher_waits_until_the_local_bound(self):
+        self.assertEqual(fc.reap_decision(self.ENTRY, 1000 + fc.LAUNCH_TIMEOUT_SECONDS, None, True), ('wait', None))
+        self.assertEqual(fc.reap_decision(self.ENTRY, 1000 + fc.LAUNCH_TIMEOUT_SECONDS + 1, None, True)[0], 'overdue')
+
+    def test_the_local_bound_is_about_660_seconds_not_the_remote_3200(self):
+        self.assertEqual(fc.LAUNCH_TIMEOUT_SECONDS, 660)
+
+
 # --- wiring: bin/factory-conductor with every outside call replaced by a fake ----------------------------------------
 
 import copy  # noqa: E402
@@ -626,6 +677,8 @@ class ConductorCase(unittest.TestCase):
         m.REPO = root / 'repo'
         m.ALERTS_DIR = root / 'alerts'
         m.ALERTS_LOG = root / 'alerts' / 'seat-alerts.log'
+        m.REGISTERING = root / 'registering'
+        m.THROUGHPUT_LOG = root / 'throughput.jsonl'
         for d in (m.TEAMS, m.REPORTS, m.WORKTREES, m.REPO / '.beans', m.ALERTS_DIR):
             d.mkdir(parents=True)
         self.calls = []
@@ -640,6 +693,13 @@ class ConductorCase(unittest.TestCase):
         self.beans = []
         m.run = self.fake_run
         m.ssh = self.fake_ssh
+        m.launch = self.fake_launch
+        m.proc_command = lambda pid: ''
+        self.live = []                  # launchers a real `ps` would show: {'pid','age','command'}
+        self.real_live_launchers = m.live_launchers
+        m.live_launchers = lambda: list(self.live)
+        self.land_hangs = False         # True: the launcher never writes its exit file and looks alive
+        self.launch_raises = {}         # bean -> exception its launch raises
         m.records = lambda: [{'bean': b} for b in self.team_beans]
         m.lander_busy = lambda: False
         m.running = lambda pattern: False
@@ -674,6 +734,20 @@ class ConductorCase(unittest.TestCase):
     def receipt(self, bean, who, verdict='APPROVE', tip=None):
         (self.m.REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md').write_text(
             f'x\n\nREVIEWED: {tip or self.tip}\nVERDICT: {verdict}\n')
+
+    def fake_launch(self, argv):
+        """The detached launcher: it records the factory-land call, then (unless hanging) has already finished."""
+        land, bean, tip, log_file, rc_file = argv[4:9]
+        if bean in self.launch_raises:
+            raise self.launch_raises[bean]
+        self.calls.append(('run', [land, bean, tip]))
+        self.launches = getattr(self, 'launches', []) + [dict(bean=bean, tip=tip, log=log_file, rc=rc_file, argv=list(argv))]
+        if self.land_hangs:
+            self.live.append({'pid': str(os.getpid()), 'age': 5, 'command': f'sh -c x factory-land-launch {rc_file}'})
+            return os.getpid()
+        Path(log_file).write_text(self.land_err)
+        Path(rc_file).write_text(f'{self.land_rc}\n')
+        return 2 ** 22 + 12345      # no such process
 
     def fake_run(self, argv, timeout=120, check=True, cwd=None):
         self.calls.append(('run', list(argv)))
@@ -761,6 +835,7 @@ class LandWiring(ConductorCase):
         self.seed({}, {self.BEAN: [T1]})
         self.step()
         self.assertEqual(len(self.factory_land_calls()), 1)
+        self.step()      # the next tick reaps the finished launch
         entry = self.state()['registered'][self.BEAN]
         self.assertEqual(entry['tip'], T2)
         self.step()
@@ -793,6 +868,7 @@ class LandWiring(ConductorCase):
         self.seed({})
         self.land_rc = 11
         self.land_err = 'factory-land: held list lacks 1303_x.sql'
+        self.step()
         self.step()
         self.assertEqual(self.state()['spent'], {self.BEAN: [T1]})
         self.assertIn('held list lacks', (self.m.TEAMS / self.BEAN / 'lander-refusal.md').read_text())
@@ -856,31 +932,24 @@ class LandWiring(ConductorCase):
         self.land_rc = 22
         self.land_err = 'factory-land: node_modules is missing'
         self.step()
+        self.step()
         called = [c[1][1] for c in self.factory_land_calls()]
         self.assertEqual(called, ['app4-aaaa', 'app4-bbbb'])
         self.assertIn('node_modules', (self.m.TEAMS / 'app4-aaaa' / 'lander-notice.md').read_text())
 
-    def test_a_timed_out_registration_does_not_block_the_next_bean_and_keeps_its_tip(self):
-        import subprocess
+    def test_a_launch_that_cannot_start_does_not_block_the_next_bean_and_keeps_its_tip(self):
         for bean in ('app4-aaaa', 'app4-bbbb'):
             self.add_team(bean)
         self.seed({})
-        real = self.m.run
-
-        def run(argv, timeout=120, check=True, cwd=None):
-            if os.path.basename(argv[0]) == 'factory-land' and argv[1] == 'app4-aaaa':
-                self.calls.append(('run', list(argv)))
-                raise subprocess.TimeoutExpired(argv, timeout)
-            return real(argv, timeout, check, cwd)
-        self.m.run = run
+        self.launch_raises = {'app4-aaaa': OSError('no fork')}
         self.step()
         called = [c[1][1] for c in self.factory_land_calls()]
-        self.assertEqual(called, ['app4-aaaa', 'app4-bbbb'])
+        self.assertEqual(called, ['app4-bbbb'])
         state = self.state()
         self.assertEqual(state.get('spent', {}), {})
-        self.assertIn('app4-bbbb', state['registered'])
-        self.assertNotIn('app4-aaaa', state['registered'])
-        self.assertIn('timed out', (self.m.TEAMS / 'app4-aaaa' / 'lander-notice.md').read_text())
+        self.assertIn('app4-bbbb', state['registering'])
+        self.assertNotIn('app4-aaaa', state['registering'])
+        self.assertIn('did not start', (self.m.TEAMS / 'app4-aaaa' / 'lander-notice.md').read_text())
 
     def test_a_success_still_stops_after_one_registration(self):
         for bean in ('app4-aaaa', 'app4-bbbb'):
@@ -930,6 +999,585 @@ class LandWiring(ConductorCase):
         self.step()
         self.assertIn(self.BEAN, self.state()['registered'])
         self.assertIn('needs 1301', (self.m.TEAMS / self.BEAN / 'lander-notice.md').read_text())
+
+
+class RegistrationWiring(ConductorCase):
+    """app4-6ybm: detached, one at a time, in receipt order. Stubs only: nothing here touches the live lander."""
+    A, B, C = 'app4-aaaa', 'app4-bbbb', 'app4-cccc'
+
+    def events(self):
+        path = self.m.THROUGHPUT_LOG
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def kinds(self, kind):
+        return [e for e in self.events() if e['kind'] == kind]
+
+    def launched(self):
+        return [c[1][1] for c in self.factory_land_calls()]
+
+    def age_receipt(self, bean, seconds_ago):
+        path = self.m.REPORTS / f'factory-opus-reviewer-review-{bean}-by-codex-coder.md'
+        when = self.m.fc.now() - seconds_ago
+        os.utime(path, (when, when))
+
+    def running_entry(self, bean, pid=None, age=10, rc=None):
+        rc = rc or str(self.m.REGISTERING / f'{bean}-{T1[:10]}-x.rc')
+        return {'tip': T1, 'at': self.m.fc.now() - age, 'pid': pid or os.getpid(), 'attempt': 'x', 'rc_file': rc,
+                'log_file': rc[:-3] + '.log'}
+
+    def seed_registering(self, bean, entry, **extra):
+        self.m.fc.save_state(self.m.STATE, dict({'registered': {}, 'spent': {}, 'registering': {bean: entry}}, **extra))
+
+    # --- candidates, order, one at a time
+    def test_land_candidate_exists_while_the_lander_is_busy(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.m.lander_busy = lambda: True
+        self.step()
+        self.assertEqual(self.launched(), [])
+        sample = self.kinds('sample')[-1]
+        self.assertEqual((sample['busy'], sample['waiting']), (True, 1))       # the ready bean is a waiting candidate, not hidden
+        self.assertEqual(len(self.kinds('ready')), 1)
+
+    def test_land_starts_the_oldest_ready_receipt_first_one_per_tick(self):
+        for bean, ago in ((self.A, 100), (self.B, 300), (self.C, 200)):
+            self.add_team(bean)
+            self.age_receipt(bean, ago)
+        self.seed({})
+        self.step()
+        self.assertEqual(self.launched(), [self.B])
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [self.B, self.C, self.A])
+        self.assertEqual(sorted(self.state()['registered']), [self.B, self.C])
+
+    def test_land_starts_nothing_while_a_registration_is_running(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.seed_registering(self.A, self.running_entry(self.A))
+        self.step()
+        self.assertEqual(self.launched(), [])
+        self.assertIn(self.A, self.state()['registering'])
+        self.assertEqual(self.kinds('sample')[-1]['waiting'], 1)               # B waits; the registering A is not counted as waiting
+
+    def test_land_starts_nothing_while_the_lander_runs_fleet_land(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.m.lander_busy = lambda: True
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [])
+
+    def test_land_starts_the_next_bean_on_the_first_idle_tick(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 200)
+        self.age_receipt(self.B, 100)
+        self.seed({})
+        self.step()
+        self.assertEqual(self.launched(), [self.A])
+        self.assertEqual(self.state()['registering'][self.A]['tip'], T1)
+        self.step()
+        state = self.state()
+        self.assertEqual(self.launched(), [self.A, self.B])
+        self.assertEqual(state['registered'][self.A]['tip'], T1)
+        self.assertEqual(sorted(state['registering']), [self.B])
+
+    def test_land_does_not_block_behind_a_bean_that_is_not_ready(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.receipt(self.A, 'sol', 'CHANGES')
+        self.age_receipt(self.A, 500)
+        self.seed({})
+        self.step()
+        self.assertEqual(self.launched(), [self.B])
+
+    def test_the_oldest_bean_held_by_an_older_lander_tip_does_not_starve_the_next(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.tip = T1
+        self.seed({})
+        # the lander holds an OLDER tip of A (READY at T2 while the coder's tip is T1)
+        self.status = status_with(ready=f'  {self.A}--1b9d fleet/rex-codex-coder-aaaa@{T2[:9]} bean={self.A}\n')
+        self.step()
+        self.assertEqual(self.launched(), [self.B])
+
+    def test_a_bean_the_lander_already_holds_is_adopted_and_the_next_one_starts_in_the_same_pass(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.seed({})
+        self.status = status_with(ready=f'  {self.A}--1b9d fleet/rex-codex-coder-aaaa@{T1[:9]} bean={self.A}\n')
+        self.step()
+        self.assertEqual(self.launched(), [self.B])
+        self.assertEqual(self.state()['registered'][self.A]['tip'], T1)
+        adopted = self.kinds('registered')
+        self.assertEqual([(e['bean'], e.get('adopted')) for e in adopted], [(self.A, True)])
+
+    def test_an_oldest_transient_failure_goes_behind_a_ready_bean(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.age_receipt(self.B, 100)
+        self.seed({})
+        self.land_rc = 27
+        self.step()                                    # A starts and fails
+        self.land_rc = 0
+        self.step()                                    # A is reaped as a transient failure; B starts, not A again
+        self.assertEqual(self.launched(), [self.A, self.B])
+        self.assertEqual(self.state().get('spent', {}), {})
+        self.assertEqual(self.state()['retry_at'][self.A]['tip'], T1)
+
+    def test_a_backed_off_bean_is_retried_when_it_is_the_only_one(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.land_rc = 27
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [self.A, self.A])
+
+    def test_a_failure_after_the_launch_starts_nothing_more_and_is_no_failure_of_the_bean(self):
+        # Opus round 1: save_state raising once the launcher runs must not read as "nothing launched" (-> a second launch)
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.seed({})
+        self.land_hangs = True
+        real = self.m.fc.save_state
+
+        def save_state(path, state):
+            if state.get('registering'):
+                raise OSError(28, 'No space left on device')
+            return real(path, state)
+        self.m.fc.save_state = save_state
+        self.addCleanup(setattr, self.m.fc, 'save_state', real)
+        state = {'registered': {}, 'spent': {}}
+        self.m.land([], state)
+        self.assertEqual(self.launched(), [self.A])                      # exactly ONE launch
+        self.assertIn(self.A, state['registering'])
+        self.assertNotIn(self.A, state.get('retry_at', {}))              # not put into backoff
+        self.assertFalse((self.m.TEAMS / self.A / 'lander-notice.md').exists())
+
+    def test_a_held_other_bean_is_not_counted_as_waiting(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.status = status_with(ready=f'  {self.A}--1b9d fleet/rex-codex-coder-aaaa@{T2[:9]} bean={self.A}\n')
+        self.step()
+        self.assertEqual(self.kinds('sample')[-1]['waiting'], 0)
+
+    def test_a_launcher_the_state_file_lost_is_still_running_so_no_second_one_starts(self):
+        # Opus round 2: the state save keeps failing (disk full across the tick); the next tick has no registering entry
+        self.add_team(self.A)
+        self.seed({})
+        self.land_hangs = True
+        real = self.m.fc.save_state
+
+        def save_state(path, state):
+            if state.get('registering'):
+                raise OSError(28, 'No space left on device')
+            return real(path, state)
+        self.m.fc.save_state = save_state
+        self.addCleanup(setattr, self.m.fc, 'save_state', real)
+        state = self.m.fc.load_state(self.m.STATE)
+        self.m.land([], state)
+        with self.assertRaises(OSError):
+            self.m.fc.save_state(self.m.STATE, state)                  # the tick's own save fails too
+        first_files = sorted(p.name for p in self.m.REGISTERING.iterdir())
+        self.m.fc.save_state = real                                     # tick 2: saves work again
+        state = self.m.fc.load_state(self.m.STATE)
+        self.assertNotIn(self.A, state.get('registering', {}))
+        self.m.land([], state)
+        self.assertEqual(self.launched(), [self.A])                      # exactly ONE launch in total
+        self.assertEqual(sorted(p.name for p in self.m.REGISTERING.iterdir()), first_files)   # none of its files deleted
+
+    def test_the_real_process_list_finds_a_launcher_by_its_argv_only(self):
+        fresh = load_conductor()
+        fresh.REGISTERING = Path(self.tmp.name) / 'registering'
+        mine = subprocess.Popen(['sh', '-c', 'sleep 30; :', 'factory-land-launch', str(fresh.REGISTERING / 'x.rc')], start_new_session=True)
+        other = subprocess.Popen(['sh', '-c', 'sleep 30; :', 'factory-land-launch', '/elsewhere/x.rc'], start_new_session=True)
+        for proc in (mine, other):
+            self.addCleanup(lambda p=proc: (p.kill(), p.wait()))
+        found = fresh.live_launchers()
+        self.assertEqual([l['pid'] for l in found], [str(mine.pid)])
+        self.assertIsNotNone(found[0]['age'])
+        self.assertLess(found[0]['age'], 60)
+
+    def lost(self, age, rc=None):
+        rc = rc or str(self.m.REGISTERING / f'{self.A}-{T1[:10]}-zz.rc')
+        return {'pid': '4242', 'age': age, 'command': f'sh -c x factory-land-launch /f/factory-land {self.A} {T1} {rc[:-3]}.log {rc}'}
+
+    def record_commands(self):
+        """Record every argv given to subprocess.run (passed through); the injected run helper and launch are read from self.calls."""
+        self.argvs = []
+        real = self.m.subprocess.run
+        self.addCleanup(setattr, self.m.subprocess, 'run', real)
+        self.m.subprocess.run = lambda argv, *a, **k: (self.argvs.append(list(argv) if not isinstance(argv, str) else [argv]), real(argv, *a, **k))[1]
+
+    def assert_no_kill_command(self):
+        every = self.argvs + [c[1] for c in self.calls if c[0] == 'run'] + [l['argv'] for l in getattr(self, 'launches', [])]
+        bad = [a for a in every if any(w in os.path.basename(str(x)) for x in a for w in ('kill', 'pkill', 'killall'))
+               or any(' kill ' in f' {x} ' or 'kill -' in str(x) for x in a)]
+        self.assertEqual(bad, [])
+
+    def lost_setup(self, age, with_child=False):
+        self.add_team(self.A)
+        self.seed({})
+        self.m.REGISTERING.mkdir(parents=True, exist_ok=True)
+        self.lost_files = [self.m.REGISTERING / f'{self.A}-{T1[:10]}-zz{suffix}' for suffix in ('.log', '.rc.tmp')]
+        for f in self.lost_files:
+            f.write_text('x')
+        self.child = None
+        if with_child:
+            self.child = subprocess.Popen(['sleep', '60'], start_new_session=True)      # harmless: must still be alive afterwards
+            self.addCleanup(lambda: (self.child.kill(), self.child.wait()))
+        self.record_commands()
+        self.live = [self.lost(age)]
+        if self.child:
+            self.live[0]['pid'] = str(self.child.pid)
+        self.alerts = lambda: [e for e in self.state().get('alert_outbox', []) if e['kind'] == 'launcher_overdue']
+        self.signals = []
+        for name in ('kill', 'killpg'):                  # must-fire: any signal sent to anything raises the flag
+            real = getattr(self.m.os, name)
+            self.addCleanup(setattr, self.m.os, name, real)
+            setattr(self.m.os, name, lambda pid, sig, _r=real: (self.signals.append((pid, sig)), _r(pid, sig))[1] if sig == 0 else self.signals.append((pid, sig)))
+
+    def test_a_young_lost_launcher_raises_no_alert_and_blocks_a_start(self):
+        self.lost_setup(60)
+        self.step()
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(self.launched(), [])
+        self.assertTrue(all(f.exists() for f in self.lost_files))
+
+    def test_an_old_lost_launcher_raises_an_alert_and_is_not_killed(self):
+        self.lost_setup(fc.LAUNCH_TIMEOUT_SECONDS + 1, with_child=True)
+        self.step()
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(self.A, alerts[0]['line'])
+        self.assertIn(str(self.child.pid), alerts[0]['line'])
+        self.assertIn(str(fc.LAUNCH_TIMEOUT_SECONDS + 1), alerts[0]['line'])
+        self.assertIsNone(self.child.poll())                       # still alive
+        self.assertEqual([s for s in self.signals if s[1] != 0], [])
+        self.assert_no_kill_command()
+        self.assertTrue(all(f.exists() for f in self.lost_files))   # its files are kept too
+        self.assertEqual(self.launched(), [])                       # and it still blocks a second launch
+
+    def test_an_old_lost_launcher_alerts_once_across_ticks(self):
+        self.lost_setup(fc.LAUNCH_TIMEOUT_SECONDS + 100, with_child=True)
+        self.step()
+        self.step()
+        self.assertEqual(len(self.alerts()) + sum(1 for k in self.state().get('alert_sent', []) if k.startswith('launcher_overdue:lost:')), 1)
+        self.assertIsNone(self.child.poll())
+
+    def test_a_lost_launcher_at_exactly_the_bound_raises_no_alert(self):
+        self.lost_setup(fc.LAUNCH_TIMEOUT_SECONDS)
+        self.step()
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_lost_launcher_with_an_unparseable_age_raises_no_alert_and_blocks(self):
+        self.lost_setup(None)
+        self.step()
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(self.launched(), [])
+
+    def test_parse_etime_is_exact_or_none(self):
+        p = self.m.parse_etime
+        self.assertEqual((p('00:05'), p('12:34'), p('1:02:03'), p('2-03:04:05')), (5, 754, 3723, 2 * 86400 + 3 * 3600 + 4 * 60 + 5))
+        for bad in ('', 'abc', '5', '1:2', '1-2', '12:3x', None):
+            self.assertIsNone(p(bad), bad)
+
+    def test_a_failing_ps_is_cannot_tell_and_starts_nothing(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.m.live_launchers = self.real_live_launchers
+        real = self.m.subprocess.run
+        self.m.subprocess.run = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, '', 'ps: broken')
+        self.addCleanup(setattr, self.m.subprocess, 'run', real)
+        with self.assertRaises(RuntimeError):
+            self.m.live_launchers()
+        self.step()
+        self.assertEqual(self.launched(), [])
+
+    def test_when_the_process_list_cannot_be_read_nothing_starts(self):
+        self.add_team(self.A)
+        self.seed({})
+
+        def broken():
+            raise OSError('ps failed')
+        self.m.live_launchers = broken
+        self.step()
+        self.assertEqual(self.launched(), [])
+
+    # --- reaping
+    def test_reap_refusal_exit_spends_the_tip_and_continues(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.seed({})
+        self.land_rc = 10
+        self.land_err = 'factory-land: held list lacks 1303_x.sql'
+        self.step()
+        self.land_rc = 0
+        self.step()
+        state = self.state()
+        self.assertEqual(state['spent'], {self.A: [T1]})
+        self.assertEqual(len(state['alert_outbox']), 1)
+        self.assertEqual(self.launched(), [self.A, self.B])
+        self.assertEqual([e['reason'] for e in self.kinds('closed')], ['refused'])
+
+    def test_reap_transient_exit_does_not_spend_the_tip(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.land_rc = 27
+        self.step()
+        self.step()
+        self.assertEqual(self.state().get('spent', {}), {})
+        self.assertNotIn(self.A, self.state()['registered'])
+
+    def test_reap_dead_pid_without_rc_is_transient(self):
+        self.add_team(self.A)
+        entry = self.running_entry(self.A, pid=2 ** 22 + 777)
+        self.seed_registering(self.A, entry)
+        self.land_hangs = True
+        self.step()
+        self.assertEqual(self.state().get('spent', {}), {})
+        self.assertIn('did not finish', (self.m.TEAMS / self.A / 'lander-notice.md').read_text())
+        self.assertEqual(self.launched(), [self.A])             # dropped, then retried (alone) in the same pass
+
+    def test_an_unreadable_exit_file_is_transient(self):
+        self.add_team(self.A)
+        entry = self.running_entry(self.A, pid=2 ** 22 + 777)
+        Path(entry['rc_file']).parent.mkdir(parents=True, exist_ok=True)
+        Path(entry['rc_file']).write_text('garbage')
+        self.seed_registering(self.A, entry)
+        self.land_hangs = True
+        self.step()
+        self.assertEqual(self.state().get('spent', {}), {})
+
+    def test_a_tracked_launch_past_the_local_bound_alerts_and_is_never_killed_and_keeps_its_entry(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        child = subprocess.Popen(['sleep', '60'], start_new_session=True)       # harmless child standing in for the launcher
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        sent = []
+        for name in ('kill', 'killpg'):
+            real = getattr(self.m.os, name)
+            self.addCleanup(setattr, self.m.os, name, real)
+            setattr(self.m.os, name, lambda pid, sig, _r=real: _r(pid, sig) if sig == 0 else sent.append((pid, sig)))
+        self.record_commands()
+        self.seed_registering(self.A, self.running_entry(self.A, pid=child.pid, age=700))
+        self.step()
+        self.assert_no_kill_command()
+        self.assertIsNone(child.poll())                                          # still alive
+        self.assertEqual(sent, [])
+        self.assertIn(self.A, self.state()['registering'])                       # the entry stays: nothing overlaps it
+        self.assertEqual(self.launched(), [])
+        alerts = [e for e in self.state()['alert_outbox'] if e['kind'] == 'launcher_overdue']
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(self.A, alerts[0]['line'])
+        self.assertIn(str(child.pid), alerts[0]['line'])
+        self.assertEqual(self.state().get('spent', {}), {})
+        self.step()                                                              # alerts once per attempt
+        self.assertEqual(len([e for e in self.state()['alert_outbox'] if e['kind'] == 'launcher_overdue']), 1)
+
+    def test_an_overdue_launcher_that_then_exits_is_reaped_by_its_exit_file(self):
+        self.add_team(self.A)
+        entry = self.running_entry(self.A, age=700)
+        self.seed_registering(self.A, entry)
+        self.step()
+        self.assertIn(self.A, self.state()['registering'])
+        Path(entry['rc_file']).parent.mkdir(parents=True, exist_ok=True)
+        Path(entry['rc_file']).write_text('0\n')
+        self.step()
+        self.assertNotIn(self.A, self.state().get('registering', {}))
+        self.assertIn(self.A, self.state()['registered'])
+
+    def test_no_production_code_path_can_signal_a_launcher(self):
+        # guard: the tooling may probe a pid with signal 0 (pid_alive) and nothing else
+        import re as _re
+        root = Path(__file__).resolve().parent.parent
+        for path in list((root / 'bin').glob('factory-*')) + list((root / 'lib').glob('factory_*.py')):
+            if path.is_dir():
+                continue
+            text = path.read_text()
+            self.assertNotRegex(text, r'\bkill_launcher\b', path.name)
+            self.assertNotRegex(text, r'os\.killpg\s*\(', path.name)
+            self.assertNotRegex(text, r'\bSIG(KILL|TERM|INT|HUP|QUIT)\b', path.name)
+            self.assertNotRegex(text, r'(?<!\bos)\.(kill|terminate|send_signal)\s*\(', path.name)
+            self.assertNotRegex(text, r"""\[\s*['"](kill|pkill|killall)['"]""", path.name)
+            self.assertNotRegex(text, r'\b(pkill|killall)\b', path.name)
+            self.assertNotRegex(text, r'(?<![\w.-])kill\s+-\w+', path.name)
+            for call in _re.findall(r'os\.kill\s*\((.*)', text):
+                self.assertTrue(call.replace(' ', '').rstrip(')').endswith(',0'), f'{path.name}: os.kill({call})')
+
+    def test_pid_alive_is_the_existing_helper_and_a_permission_error_is_not_death(self):
+        real = self.m.os.kill
+
+        def kill(pid, sig):
+            raise PermissionError()
+        self.m.os.kill = kill
+        self.addCleanup(setattr, self.m.os, 'kill', real)
+        self.assertTrue(self.m.pid_alive(1234))
+        self.assertEqual(self.m.fc.reap_decision({'at': 0}, 5, None, self.m.pid_alive(1234)), ('wait', None))
+
+    def test_a_same_tip_retry_never_reads_the_previous_attempts_exit_file(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.land_rc = 27
+        self.step()
+        first = self.state()['registering'][self.A]['rc_file']
+        self.assertTrue(Path(first).exists())
+        self.land_hangs = True                         # the retry's launcher is alive and has written nothing yet
+        self.step()                                    # reaps the transient rc, retries the same tip
+        second = self.state()['registering'][self.A]
+        self.assertNotEqual(first, second['rc_file'])
+        self.assertFalse(Path(first).exists())          # the stale exit file was deleted before the retry
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [self.A, self.A])                 # still running: not reaped, no third launch
+        self.assertEqual(self.state()['registering'][self.A]['rc_file'], second['rc_file'])
+        self.assertNotIn(self.A, self.state()['registered'])
+
+    def test_start_registration_returns_the_entry_persisted_without_waiting(self):
+        self.add_team(self.A)
+        state = {'registered': {}}
+        self.land_hangs = True
+        entry = self.m.start_registration(self.A, T1, state)
+        self.assertEqual(entry, state['registering'][self.A])
+        self.assertEqual(self.state()['registering'][self.A], entry)       # on disk before land() returns
+        self.assertEqual(entry['pid'], os.getpid())
+        self.assertIn(entry['attempt'], entry['rc_file'])
+
+    def test_the_launch_is_positional_and_the_exit_file_atomic(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.step()
+        argv = self.launches[-1]['argv']
+        self.assertEqual(argv[:3], ['sh', '-c', self.m.LAUNCH_SCRIPT])
+        self.assertNotIn(self.A, self.m.LAUNCH_SCRIPT)
+        self.assertNotIn(T1, self.m.LAUNCH_SCRIPT)
+        self.assertEqual(argv[4:7], [str(self.m.HERE / 'factory-land'), self.A, T1])
+        # run the real script with a stand-in factory-land, in a directory whose name would break an interpolated shell
+        folder = Path(self.tmp.name) / "odd dir; touch pwned '"
+        folder.mkdir()
+        fake = folder / 'factory-land'
+        fake.write_text('#!/bin/sh\necho "hello $1 $2"; echo oops >&2; exit 7\n')
+        fake.chmod(0o755)
+        log_file, rc_file = folder / 'x.log', folder / 'x.rc'
+        spy = folder / 'bin'
+        spy.mkdir()
+        (spy / 'mv').write_text(f'#!/bin/sh\necho "$1 $2" >> "{folder}/mv.calls"\nexec /bin/mv "$@"\n')
+        (spy / 'mv').chmod(0o755)
+        subprocess.run(['sh', '-c', self.m.LAUNCH_SCRIPT, 'launch', str(fake), self.A, T1, str(log_file), str(rc_file)], check=True,
+                       env={'PATH': f'{spy}:/usr/bin:/bin'})
+        self.assertEqual((folder / 'mv.calls').read_text().strip(), f'{rc_file}.tmp {rc_file}')   # published by rename, never written in place
+        self.assertEqual(rc_file.read_text(), '7\n')
+        self.assertIn('hello app4-aaaa', log_file.read_text())
+        self.assertIn('oops', log_file.read_text())
+        self.assertFalse((folder / 'x.rc.tmp').exists())
+        self.assertFalse((folder.parent / 'pwned').exists())
+
+    def test_reap_runs_after_check_registrations_so_an_ssh_failure_loses_nothing(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        done_entry = self.running_entry(self.A, pid=2 ** 22 + 5)
+        Path(done_entry['rc_file']).parent.mkdir(parents=True, exist_ok=True)
+        Path(done_entry['rc_file']).write_text('0\n')
+        self.m.fc.save_state(self.m.STATE, {'registered': {self.B: {'tip': T1, 'at': self.m.fc.now() - OLD_AGE}}, 'spent': {},
+                                            'registering': {self.A: done_entry}})
+        before = self.m.STATE.read_bytes()
+        self.raise_on_status = True
+        self.step()
+        self.assertEqual(self.m.STATE.read_bytes(), before)               # the entry is still there to be reaped next tick
+        self.raise_on_status = False
+        self.step()
+        self.assertEqual(self.state()['registered'][self.A]['tip'], T1)
+
+    def test_land_one_exception_does_not_stop_other_beans(self):
+        self.add_team(self.A)
+        self.add_team(self.B)
+        self.age_receipt(self.A, 500)
+        self.seed({})
+        real = self.m.read_receipts
+
+        def read_receipts(bean):
+            if bean == self.A:
+                raise RuntimeError('unreadable receipts')
+            return real(bean)
+        self.m.read_receipts = read_receipts
+        self.step()
+        self.assertEqual(self.launched(), [self.B])
+        self.assertIn('unreadable receipts', self.m.LOG.read_text())
+
+    def test_a_bean_that_is_registering_is_not_a_candidate(self):
+        self.add_team(self.A)
+        self.seed_registering(self.A, self.running_entry(self.A))
+        self.step()
+        self.assertEqual(self.kinds('ready'), [])
+
+    # --- must not regress: the receipt rule is untouched
+    def test_changes_receipt_at_the_exact_tip_still_refuses(self):
+        self.add_team(self.A)
+        self.receipt(self.A, 'sol', 'CHANGES')
+        self.seed({})
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [])
+
+    def test_stale_receipt_tip_still_does_not_register(self):
+        self.add_team(self.A, approve_tip=T2)
+        self.seed({})
+        self.step()
+        self.step()
+        self.assertEqual(self.launched(), [])
+
+    # --- throughput events
+    def test_ready_event_written_once_per_tip(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.m.lander_busy = lambda: True
+        for _ in range(3):
+            self.step()
+        self.assertEqual([(e['bean'], e['tip']) for e in self.kinds('ready')], [(self.A, T1)])
+        self.tip = T2
+        self.receipt(self.A, 'opus', 'APPROVE', tip=T2)
+        self.step()
+        self.assertEqual([e['tip'] for e in self.kinds('ready')], [T1, T2])
+
+    def test_registered_event_is_the_exit_file_mtime(self):
+        self.add_team(self.A)
+        self.seed({})
+        self.step()
+        rc = Path(self.state()['registering'][self.A]['rc_file'])
+        os.utime(rc, (1_700_000_000, 1_700_000_000))
+        self.step()
+        self.assertEqual([(e['bean'], e['at']) for e in self.kinds('registered')], [(self.A, 1_700_000_000)])
+
+    def test_on_main_event_is_the_earliest_matching_commit(self):
+        self.add_team(self.A)
+        at = self.m.fc.now() - OLD_AGE
+        self.seed({self.A: {'tip': T1, 'at': at}})
+        lines = [f'{"c" * 40} {at + 900} feat({self.A}): second', f'{"d" * 40} {at + 300} fix({self.A}): first']
+        self.step(lines=lines)
+        self.assertEqual([(e['bean'], e['at']) for e in self.kinds('on_main')], [(self.A, at + 300)])
+
+    def test_a_dropped_registration_closes_its_pair(self):
+        self.add_team(self.A)
+        self.seed({self.A: {'tip': T1, 'at': self.m.fc.now() - OLD_AGE}})
+        self.status = status_with(dropped=f'  {self.A}--1b9d fleet/rex-codex-coder-aaaa@{T1[:9]} cannot compose\n')
+        self.step()
+        self.assertEqual([e['reason'] for e in self.kinds('closed')], ['dropped'])
+
+    def test_failed_metrics_write_does_not_abort_land(self):
+        self.add_team(self.A)
+        self.seed({})
+        blocker = Path(self.tmp.name) / 'blocker'
+        blocker.write_text('a file where a directory should be')
+        self.m.THROUGHPUT_LOG = blocker / 'factory-throughput.jsonl'
+        self.step()
+        self.assertEqual(self.launched(), [self.A])
+        self.assertIn('throughput log write failed', self.m.LOG.read_text())
 
 
 class AlertOutbox(unittest.TestCase):
@@ -1004,6 +1652,7 @@ class ReviewerWiring(ConductorCase):
         self.team(self.A, light='APPROVE')
         self.step()
         self.assertEqual(self.registered_beans(), [self.A])
+        self.step()
         self.assertEqual(self.state()['registered'][self.A]['tip'], T1)
 
     def test_a_critical_bean_with_only_a_light_receipt_is_not_registered(self):
@@ -1105,6 +1754,7 @@ class ReviewerWiring(ConductorCase):
         self.m.TEAMS.rmdir()
         self.m.TEAMS.write_text('a file where the teams directory should be')
         self.step()
+        self.step()      # A is reaped (transient, behind B now), B starts
         self.assertEqual(self.registered_beans(), [self.A, self.B])
 
     def test_the_old_needed_reviewers_helper_is_gone(self):
@@ -1296,6 +1946,7 @@ class AlertWiring(ConductorCase):
         self.land_rc = 15
         self.land_err = 'factory-land: stacked'
         self.step()
+        self.step()
         self.drain()
         self.assertEqual(len(self.alerts()), 1)
         self.assertIn('lander_refused factory-land: stacked', self.alerts()[0])
@@ -1375,13 +2026,14 @@ class AlertWiring(ConductorCase):
         self.seed({})
         self.land_rc = 20
         self.land_err = 'git fetch origin main failed'
-        for _ in range(9):
+        for _ in range(10):      # the first tick only starts a launch: nine failures are reaped
             self.step()
         self.assertEqual(self.state().get('alert_outbox', []), [])
         self.step()
         self.assertEqual([e['kind'] for e in self.state()['alert_outbox']], ['repeat_failure'])
         self.land_rc = 0
-        self.step()
+        self.step()      # reaps the failed launch, starts one that succeeds
+        self.step()      # reaps the success
         self.assertEqual(self.state()['failures'], {})
 
     def test_reconcile_starts_counts_a_dead_start_and_resets_on_a_team(self):
@@ -1712,6 +2364,35 @@ def _row_test(n, critical, approvals, rostered, admitted):
 for _row in Admission.ROWS:
     setattr(Admission, f'test_row_{_row[0]}_{"critical" if _row[1] else "ordinary"}_{"_".join(_row[2])}_carbon_rostered_{"yes" if _row[3] else "no"}'
             f'_{"admit" if _row[4] else "refuse"}', _row_test(*_row))
+
+
+class IdleSlotMinutes(unittest.TestCase):
+    """U5: idle_slot_minutes(log_text, day, tick_seconds=120) with a six-line fixture."""
+
+    FIXTURE = (
+        "2026-12-18T06:17:55Z keepfull: started nothing: team_ceiling working=5 non_parked=10 limit=10 queued=1 held_by=\n"
+        "2026-12-18T06:20:57Z keepfull: started nothing: team_ceiling working=3 non_parked=10 limit=10 queued=1 held_by=\n"
+        "2026-12-18T06:23:59Z keepfull: started nothing: team_ceiling working=6 non_parked=10 limit=10 queued=1 held_by=\n"
+        "2026-12-18T06:27:00Z keepfull: started nothing: working_full working=7 limit=7\n"
+        "2026-12-18T06:30:00Z keepfull: started nothing: team_ceiling working=7 non_parked=10 limit=10 queued=1 held_by=\n"
+        "2026-12-17T06:17:55Z keepfull: started nothing: team_ceiling working=5 non_parked=10 limit=10 queued=1 held_by=\n"
+    )
+
+    def test_fixture_three_qualifying_lines_equal_14_minutes(self):
+        total = fc.idle_slot_minutes(self.FIXTURE, '2026-12-18')
+        self.assertEqual(total, 14.0)
+
+    def test_other_day_excluded(self):
+        total = fc.idle_slot_minutes(self.FIXTURE, '2026-12-17')
+        self.assertEqual(total, 4.0)  # (7-5)*120/60 = 4.0 minutes for one line with working=5
+
+    def test_tick_seconds_parameter(self):
+        total = fc.idle_slot_minutes(self.FIXTURE, '2026-12-18', tick_seconds=60)
+        self.assertEqual(total, 7.0)  # (2+4+1)*1 = 7 min at 60s tick
+
+    def test_no_matching_lines_returns_zero(self):
+        total = fc.idle_slot_minutes("no matching lines\n", '2026-12-18')
+        self.assertEqual(total, 0.0)
 
 
 if __name__ == '__main__':

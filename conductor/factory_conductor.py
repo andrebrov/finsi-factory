@@ -164,6 +164,42 @@ def land_action(bean, tip, receipts, needed, on_main, registered, lander_busy, s
     return 'register' if ready_to_land(receipts, tip, needed) else None
 
 
+# --- detached registrations, one at a time, in receipt order (app4-6ybm) ---------------------------------------------
+
+LAUNCH_TIMEOUT_SECONDS = 660    # the LOCAL launcher (ssh, git push, remote start): the old blocking run() bound of 600 s plus margin.
+                                # bin/factory-land's `timeout 3200` bounds the remote fleet-land.sh only; lander_busy covers that.
+RETRY_BACKOFF_SECONDS = 600     # a bean whose launch failed transiently goes behind the other ready beans for this long
+
+
+def order_registrations(candidates, now=0):
+    """The ready beans in the order they are tried. Each candidate is {'bean', 'tip', 'ready_at'} (epoch seconds of the
+    newest receipt that counts), optionally 'retry_at'. Beans in a retry backoff come after every other bean; then the
+    oldest receipt first, ties by bean id. A bean that is not ready is never a candidate, so it cannot hold up the rest."""
+    return sorted(candidates, key=lambda c: (c.get('retry_at', 0) > now, c['ready_at'], c['bean']))
+
+
+def pick_registration(candidates, now=0):
+    """(bean, tip) of the first candidate in order, or None."""
+    ordered = order_registrations(candidates, now)
+    return (ordered[0]['bean'], ordered[0]['tip']) if ordered else None
+
+
+def reap_decision(entry, now, rc_text, alive):
+    """What a state['registering'] entry means this tick: ('exit', code) | ('transient', why) | ('overdue', why) | ('wait', None).
+
+    rc_text is the content of the entry's exit file or None when it does not exist (the file is published atomically, so
+    present means complete). A live launcher past LAUNCH_TIMEOUT_SECONDS is 'overdue': the caller alerts and keeps waiting; this
+    tooling never kills a launcher (founder decision, option B), so the entry stays and nothing starts beside it."""
+    if rc_text is not None:
+        found = re.fullmatch(r'\s*(\d{1,3})\s*', rc_text)
+        return ('exit', int(found.group(1))) if found else ('transient', 'the launcher left an unreadable exit file')
+    if not alive:
+        return ('transient', 'the launcher died without an exit file')
+    if now - entry['at'] > LAUNCH_TIMEOUT_SECONDS:
+        return ('overdue', f'the launcher ran longer than {LAUNCH_TIMEOUT_SECONDS} s')
+    return ('wait', None)
+
+
 # --- registration state, keyed by (bean, tip) ---------------------------------------------------------------------
 
 REGISTRATION_STALL_SECONDS = 15 * 60
@@ -513,6 +549,34 @@ def drain_outbox(state, write):
     state['alert_outbox'] = remaining
     state['alert_sent'] = sent
     return delivered
+
+
+def idle_slot_minutes(log_text, day, tick_seconds=120):
+    """Calculate idle slot minutes for a given UTC day from conductor log.
+
+    For every log line dated `day` (UTC, YYYY-MM-DD) containing
+    'keepfull: started nothing: team_ceiling' and 'working=N' with N<7,
+    add (7-N) * tick_seconds / 60 minutes.
+
+    Args:
+        log_text: The full log text (one line per tick)
+        day: UTC date string 'YYYY-MM-DD'
+        tick_seconds: Tick interval in seconds (default 120 per D5)
+
+    Returns:
+        Total idle slot minutes as float.
+    """
+    import re
+    total = 0.0
+    # Match lines like: 2026-12-18T06:17:55Z keepfull: started nothing: team_ceiling working=5 non_parked=10 limit=10 ...
+    pattern = re.compile(rf'^{re.escape(day)}T\d{{2}}:\d{{2}}:\d{{2}}Z keepfull: started nothing: team_ceiling .*?working=(\d+)')
+    for line in log_text.splitlines():
+        m = pattern.match(line)
+        if m:
+            working = int(m.group(1))
+            if working < 7:
+                total += (7 - working) * tick_seconds / 60.0
+    return total
 
 
 # --- state load/save ----------------------------------------------------------------------------------------------

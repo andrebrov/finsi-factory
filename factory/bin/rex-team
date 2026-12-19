@@ -146,7 +146,11 @@ def cmd_spawn(ctx, argv):
     if title is None:
         print(f'{argv[0]}: could not read the bean title; the team goes in the {ctx.session} session', file=sys.stderr)
     taken_sessions = [ctx.session] + [r.get('session') for r in (ft.read_record(ctx.state, b) for b in ft.team_beans(ctx.state)) if r.get('session')]
-    plan = ft.plan_spawn(argv[0], coder, ctx.env, ft.live_beans(ctx.state), taken=ft.team_beans(ctx.state), title=title,
+    # Use slot_beans for the cap check (slot holders), but team_beans for duplicate detection
+    registered = load_registered()
+    teams_dir = team_home()
+    existing = ft.slot_beans(ctx.state, registered, teams_dir)
+    plan = ft.plan_spawn(argv[0], coder, ctx.env, existing, taken=ft.team_beans(ctx.state), title=title,
                          sessions=taken_sessions, pi_counts=ft.pi_counts(ctx.state))
     ft.write_record(ctx.state, plan)  # first, so a spawn that dies half-way can still be dissolved
     session = plan.get('session')
@@ -296,6 +300,33 @@ def team_home():
 
 def reports_home():
     return Path(os.environ.get('REX_TEAM_REPORTS') or Path.home() / '.local/share/fleet-reports/teams')
+
+
+def load_registered(conductor_state_path=None):
+    """Load registered beans from conductor-state.json.
+
+    Args:
+        conductor_state_path: Optional path to conductor-state.json. If not provided,
+            uses REX_TEAM_CONDUCTOR_STATE env var or default ~/.rex-fleet/conductor-state.json.
+
+    Returns:
+        Dict of registered beans, or {} if file is missing/unreadable or not a dict.
+    """
+    if conductor_state_path is None:
+        conductor_state_path = os.environ.get('REX_TEAM_CONDUCTOR_STATE')
+    if conductor_state_path is None:
+        conductor_state_path = str(Path.home() / '.rex-fleet/conductor-state.json')
+    try:
+        with open(conductor_state_path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    registered = data.get('registered', {})
+    if not isinstance(registered, dict):
+        return {}
+    return registered
 
 
 BLOCKING_STATES = {'out-of-credits': 'out-of-credits', 'blocked': 'blocked', 'exited': 'exited', 'error': 'error', 'missing': 'missing'}

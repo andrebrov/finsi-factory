@@ -6,6 +6,12 @@ release main. Run by launchd every two minutes (config/dev.finsi.factory-conduct
 facts, asks the pure decision functions, performs at most one action per loop, and logs every action and every failure
 to ~/.rex-fleet/conductor.log. State lives in ~/.rex-fleet/conductor-state.json. Nothing here edits a seat's work.
 
+Landing (app4-6ybm): at most ONE registration runs at a time. `land` starts `factory-land` detached (its own session, one
+log and one atomically published exit file per attempt under ~/.rex-fleet/registering/) and never waits for it; the
+launch is reaped on a later tick, after check_registrations succeeded, and the next ready bean starts on the first tick
+the lander is idle, oldest receipt first. A launcher still alive after 660 s raises an alert (bean, pid, age) and is NEVER killed by this tooling
+(founder decision, option B); its entry stays, so nothing starts beside it. Events go to ~/.rex-fleet/factory-throughput.jsonl (report: bin/fleet-throughput).
+
 Restamp (app4-6e6g): after land, for each team whose coder tip moved past a standing reviewer's APPROVE (a rebase, a
 reword) and has been quiet and clean for 10 minutes, one prompt per tick goes to the first idle reviewer (rex-team review)
 asking it to compare the two tips and write its own fresh receipt, with the verdict its findings support. Recorded in the
@@ -26,6 +32,7 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,8 +40,10 @@ sys.path.insert(0, str(HERE.parent / 'lib'))
 import factory_conductor as fc  # noqa: E402
 import factory_land_policy as flp  # noqa: E402
 import factory_restamp as frs  # noqa: E402
+import fleet_slots  # noqa: E402
 import fleet_team  # noqa: E402
 import factory_seat_plan as sp  # noqa: E402
+import factory_throughput as ftp  # noqa: E402
 from factory_seat_judge import judge as _judge, load_key, replay_record  # noqa: E402
 from factory_seat_ports import RealPorts, host_env_value  # noqa: E402
 
@@ -59,6 +68,10 @@ CEILING_HOST_ENV = HOME / '.rex-fleet/conductor-host-env'
 SEAT_JUDGE_CALLS = HOME / '.rex-fleet/seat-judge-calls.jsonl'
 ALERTS_DIR = HOME / '.rex-fleet/alerts'
 ALERTS_LOG = ALERTS_DIR / 'seat-alerts.log'
+REGISTERING = HOME / '.rex-fleet/registering'          # one log and one exit file per launch attempt (app4-6ybm)
+THROUGHPUT_LOG = HOME / '.rex-fleet/factory-throughput.jsonl'
+# $0 name, $1 factory-land, $2 bean, $3 tip, $4 log, $5 exit file: positional, nothing interpolated; the exit file is published atomically
+LAUNCH_SCRIPT = '"$1" "$2" "$3" >"$4" 2>&1; rc=$?; printf "%s\\n" "$rc" >"$5.tmp" && mv "$5.tmp" "$5"'
 for _name in [n for n in ENV if n == 'TYPESAFE_API_KEY' or re.search(r'(?i)typesafe.*key', n)]:
     del ENV[_name]  # no child process of the conductor ever sees the Jev key
 
@@ -209,9 +222,9 @@ def reconcile_starts(state):
         log(f'seat alert: {line}')
 
 
-def ceiling_env_file():
-    """A conductor-owned copy of the host env file with FLEET_MAX_TEAMS=10, for the `rex-team start` child only."""
-    text = sp.host_env_with_cap(HOST_ENV_SRC.read_text(), sp.CEILING)
+def ceiling_env_file(cap=None):
+    """A conductor-owned copy of the host env file with FLEET_MAX_TEAMS=<cap> (default the ceiling), for the `rex-team start` child only."""
+    text = sp.host_env_with_cap(HOST_ENV_SRC.read_text(), sp.CEILING if cap is None else cap)
     CEILING_HOST_ENV.parent.mkdir(parents=True, exist_ok=True)
     tmp = CEILING_HOST_ENV.with_name(CEILING_HOST_ENV.name + '.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -316,6 +329,17 @@ def started_nothing(code, detail=''):
     return f'started nothing: {code}'
 
 
+def count_slot_holders(recs, state, teams_dir):
+    """Count teams that hold a slot (not parked, not registered, not waiting for foreman, not founder pending)."""
+    registered = (state or {}).get('registered', {})
+    count = 0
+    for record in recs:
+        bean_dir = Path(teams_dir) / record['bean']
+        if fleet_slots.holds_slot(record['bean'], record, registered, fleet_slots.BeanTeamFiles(bean_dir)):
+            count += 1
+    return count
+
+
 def keepfull(lines, observations=None, state=None, ceiling_env=None):
     """`observations` (seat states, None when gathering failed) make `live` the WORKING-seat count; None is today's count.
     Every call that starts nothing logs one `started nothing: <reason>` line and returns it."""
@@ -359,11 +383,12 @@ def keepfull(lines, observations=None, state=None, ceiling_env=None):
     except Exception as err:
         log(f'main status unavailable: {err}; starting nothing this tick')
         return 'main status unavailable'
-    non_parked = fc.live_team_count(records())
-    blocked = bean is not None and not sp.can_start(live, non_parked, bean in teams)   # 10 non-parked teams is the hard stop
+    recs = records()
+    slot_holders = count_slot_holders(recs, state, str(TEAMS))
+    blocked = bean is not None and not sp.can_start(live, slot_holders, bean in teams)   # 10 slot holders is the hard stop
     QUEUE.write_text('\n'.join(b for b in queue if b != bean or blocked) + '\n')
     if blocked:
-        return started_nothing('team_ceiling', f'working={live} non_parked={non_parked} limit={sp.CEILING} '
+        return started_nothing('team_ceiling', f'working={live} non_parked={slot_holders} limit={sp.CEILING} '
                                                f'queued={len(queue)} held_by={held_by(observations)}')
     if bean is None:
         if not queue and not gate_skipped:
@@ -483,72 +508,290 @@ def check_registrations(registered, state, lines):
             log(f'{bean} notice: {outcome[1]}')
 
 
+def throughput(event):
+    """Append one event to the throughput log. Best effort: a failed write is logged, never raised. True when written."""
+    try:
+        THROUGHPUT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(THROUGHPUT_LOG, 'a') as handle:
+            handle.write(json.dumps(event) + '\n')
+        return True
+    except OSError as err:
+        log(f'throughput log write failed ({type(err).__name__}: {str(err)[:200]}); landing goes on')
+        return False
+
+
+def launch(argv):
+    """Start the launcher in its own session and return its pid without waiting for it (the test seam of start_registration)."""
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV,
+                            cwd=str(REPO), start_new_session=True)
+    return proc.pid
+
+
+def _safe_log(message):
+    try:
+        log(message)
+    except Exception:  # noqa: BLE001 - a log failure never matters more than a running launcher
+        pass
+
+
+def parse_etime(text):
+    """Seconds of a `ps` elapsed time ([[dd-]hh:]mm:ss), or None when it is not exactly that (never guess an age)."""
+    found = re.fullmatch(r'(?:(\d+)-)?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})', (text or '').strip())
+    if not found:
+        return None
+    days, hours, minutes, seconds = (int(x or 0) for x in found.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def live_launchers():
+    """Durable evidence that a registration launch is running, independent of the state file: [{'pid','age','command'}] for
+    the live `factory-land-launch` processes whose argv names our REGISTERING directory (age None when unparseable).
+    Raises when `ps` fails (a non-zero exit is "cannot tell", never "none")."""
+    done = subprocess.run(['ps', '-axo', 'pid=,etime=,command='], capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        raise RuntimeError(f'ps exited {done.returncode}')
+    found = []
+    for line in done.stdout.splitlines():
+        if 'factory-land-launch' in line and str(REGISTERING) in line:
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3:
+                found.append({'pid': parts[0], 'age': parse_etime(parts[1]), 'command': parts[2]})
+    return found
+
+
+def handle_lost_launcher(state, launcher):
+    """A launcher the state file does not know (a failed save) blocks a start. Older than the local bound (by ps elapsed
+    time; unparseable counts as young) it raises ONE alert naming the bean, the pid and the age. It is never signalled and
+    its attempt files are never deleted: this tooling does not kill launchers (founder decision, option B)."""
+    age, pid = launcher.get('age'), launcher['pid']
+    if age is None or age <= fc.LAUNCH_TIMEOUT_SECONDS:
+        log(f'a registration launcher (pid {pid}, age {age if age is not None else "unknown"} s) is running but not in the state file; starting nothing')
+        return
+    found = re.search(r'\bapp4-[0-9a-z]+\b', launcher.get('command', ''))
+    bean = found.group(0) if found else 'unknown-bean'
+    line = (f'{bean}: the registration launcher (pid {pid}) ran {age} s, over {fc.LAUNCH_TIMEOUT_SECONDS} s, and is not in the '
+            f'state file; it is NOT killed by the conductor, look at it and end it by hand; nothing starts beside it')
+    fc.enqueue_alert(state, f'launcher_overdue:lost:{pid}', bean, 'launcher_overdue', line)
+    log(line)
+
+
+def start_registration(bean, tip, state):
+    """Launch `factory-land <bean> <tip>` detached and return at once; returns the state['registering'] entry.
+
+    One unique attempt id per launch names its log and exit file, so a retry of the same tip never reads a previous
+    attempt's exit file; files of earlier attempts of this (bean, tip) are deleted first. The entry is saved to the state
+    file immediately, so a crash after the launch cannot start a second registration beside it."""
+    REGISTERING.mkdir(parents=True, exist_ok=True)
+    short = tip[:10]
+    for stale in REGISTERING.glob(f'{bean}-{short}-*'):
+        try:
+            stale.unlink()
+        except OSError as err:
+            log(f'{bean}: could not delete {stale.name}: {err}')
+    attempt = uuid.uuid4().hex[:12]
+    log_file = REGISTERING / f'{bean}-{short}-{attempt}.log'
+    rc_file = REGISTERING / f'{bean}-{short}-{attempt}.rc'
+    pid = launch(['sh', '-c', LAUNCH_SCRIPT, 'factory-land-launch', str(HERE / 'factory-land'), bean, tip, str(log_file), str(rc_file)])
+    entry = {'tip': tip, 'at': fc.now(), 'pid': pid, 'attempt': attempt, 'rc_file': str(rc_file), 'log_file': str(log_file)}
+    state.setdefault('registering', {})[bean] = entry
+    # From here the launcher RUNS: nothing below may raise, or the caller would take it for "nothing launched" and start a
+    # second registration beside it. A failed save is retried by tick()'s own save after this step.
+    try:
+        fc.save_state(STATE, state)
+    except Exception as err:  # noqa: BLE001
+        _safe_log(f'{bean}: could not save the registering entry ({type(err).__name__}: {str(err)[:200]}); the tick saves it again')
+    _safe_log(f'{bean}: registration of {tip[:10]} started detached (pid {pid}, attempt {attempt})')
+    return entry
+
+
+def _read_text(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
+def note_register_failure(state, bean, tip, reason, notice):
+    """A transient failure: the tip is kept for a retry, the bean goes behind the others for a backoff."""
+    fc.note_failure(state, 'register', bean, reason)
+    state.setdefault('retry_at', {})[bean] = {'tip': tip, 'until': fc.now() + fc.RETRY_BACKOFF_SECONDS}
+    write_team_note(bean, 'lander-notice.md', notice)
+
+
+def reap_one(state, registered, bean, entry):
+    """Process one state['registering'] entry; True when it is finished and may be dropped."""
+    tip = entry['tip']
+    rc_text = _read_text(entry.get('rc_file'))
+    decision = fc.reap_decision(entry, fc.now(), rc_text, pid_alive(entry.get('pid')))
+    if decision[0] == 'wait':
+        return False
+    if decision[0] == 'overdue':
+        age = fc.now() - int(entry['at'])
+        line = (f'{bean}: the registration launcher (pid {entry.get("pid")}) ran {age} s, over {fc.LAUNCH_TIMEOUT_SECONDS} s; it is NOT '
+                f'killed by the conductor, look at it and end it by hand; its entry stays and nothing starts beside it')
+        fc.enqueue_alert(state, f'launcher_overdue:{bean}:{entry.get("attempt")}', bean, 'launcher_overdue', line)
+        log(line)
+        return False
+    if decision[0] == 'transient':
+        why = decision[1]
+        note_register_failure(state, bean, tip, f'registration of {tip[:10]} did not finish: {why}',
+                              f'# {bean}: registration of {tip} did not finish ({why}; will retry)\n')
+        log(f'{bean} registration did not finish (will retry, tip not spent): {why}')
+        return True
+    code = decision[1]
+    reason_text = (_read_text(entry.get('log_file')) or '').strip()
+    if code == 0:
+        fc.note_success(state, 'register', bean)
+        try:
+            at = int(Path(entry['rc_file']).stat().st_mtime)
+        except (OSError, KeyError):
+            at = fc.now()
+        registered[bean] = {'tip': tip, 'at': at}
+        state.get('retry_at', {}).pop(bean, None)
+        throughput({'bean': bean, 'tip': tip, 'kind': 'registered', 'at': at})
+        log(f'{bean} registered at {tip[:10]}: {reason_text[-120:]}')
+    elif fc.is_refusal_exit(code):
+        reason = reason_text[-1500:] or f'factory-land refused with exit {code}'
+        fc.apply_outcome(state, bean, tip, ('clear', reason))
+        fc.enqueue_alert(state, f'refused:{bean}:{(tip or "")[:10]}', bean, 'lander_refused', reason)
+        report_refusal(bean, tip, reason)
+        throughput({'bean': bean, 'tip': tip, 'kind': 'closed', 'at': fc.now(), 'reason': 'refused'})
+        log(f'{bean} refused by factory-land rc={code} at {tip[:10]}: {reason[:300]}')
+    else:
+        reason = reason_text[-600:] or f'factory-land exited {code}'
+        note_register_failure(state, bean, tip, reason,
+                              f'# {bean}: registration of {tip} failed (exit {code}, will retry)\n\n{reason}\n')
+        log(f'{bean} registration failed (transient, will retry) rc={code}: {reason[:300]}')
+    return True
+
+
+def reap_registrations(state, registered):
+    """Settle every launch that has finished. Runs after check_registrations succeeded, so an ssh failure there cannot
+    lose a registration reaped here. One bad entry never stops the others."""
+    registering = state.setdefault('registering', {})
+    for bean in sorted(registering):
+        entry = registering[bean]
+        try:
+            finished = reap_one(state, registered, bean, entry)
+        except Exception as err:  # noqa: BLE001
+            log(f'{bean}: reaping its registration failed ({type(err).__name__}: {str(err)[:200]})')
+            finished = not isinstance(entry, dict) or not entry.get('tip') or not entry.get('at')   # a malformed entry is dropped
+        if finished:
+            registering.pop(bean, None)
+
+
+def receipt_ready_at(bean, needed):
+    """The newest mtime (epoch seconds) among the receipts that count for this bean."""
+    times = []
+    for who in needed:
+        try:
+            times.append((REPORTS / f'factory-{who}-reviewer-review-{bean}-by-codex-coder.md').stat().st_mtime)
+        except OSError:
+            pass
+    return max(times) if times else float(fc.now())
+
+
+def land_one(rec, lines, state, registered, registering, spent):
+    """One bean: dissolve it when on main, else its candidate dict when it is ready to register, else None."""
+    bean = rec['bean']
+    worktrees = glob.glob(str(WORKTREES / f'{bean}-coder-*'))
+    if not worktrees:
+        return None
+    tip = run(['git', '-C', worktrees[0], 'rev-parse', 'HEAD']).stdout.strip()
+    receipts = read_receipts(bean)
+    entry = registered.get(bean)
+    on_main = bool(entry) and registered_on_main_for(bean, entry, lines)
+    in_flight = bean in registered or bean in registering
+    needed = []
+    if not (on_main or in_flight or tip in spent.get(bean, ())):   # land_action would not look at receipts otherwise
+        try:
+            needed, _ = fc.admission(receipts, tip, lambda: critical_for(bean, worktrees[0], tip), is_carbon_rostered)
+        except RosterUnreadable as err:
+            write_team_note(bean, 'lander-notice.md', f'# {bean}: could not read the lander roster ({err}); not registering {tip} yet, will retry\n')
+            log(f'{bean}: lander roster unreadable, not ready and not spent: {err}')
+            return None
+    action = fc.land_action(bean, tip, receipts, needed, on_main, in_flight, False, spent=spent.get(bean, ()))
+    if action == 'dissolve':
+        if entry.get('tip'):
+            found = ftp.earliest_main_time(bean, entry['at'], lines)
+            if found is not None:
+                throughput({'bean': bean, 'tip': entry['tip'], 'kind': 'on_main', 'at': found})
+        background([str(HERE / 'rex-team'), 'dissolve', bean, '--abandon'], 'conductor-dissolve')
+        registered.pop(bean, None)
+        log(f'{bean} is on main: dissolving its team')
+        return None
+    if action != 'register':
+        return None
+    if state.setdefault('ready_logged', {}).get(bean) != tip:
+        if throughput({'bean': bean, 'tip': tip, 'kind': 'ready', 'at': fc.now()}):
+            state['ready_logged'][bean] = tip
+    retry = (state.get('retry_at') or {}).get(bean) or {}
+    candidate = {'bean': bean, 'tip': tip, 'ready_at': receipt_ready_at(bean, needed)}
+    if retry.get('tip') == tip:
+        candidate['retry_at'] = retry.get('until', 0)
+    return candidate
+
+
 def land(lines, state):
+    """Register ready beans one at a time, detached, in receipt order (app4-6ybm). Nothing here waits for a registration:
+    a launch is started and reaped on a later tick, and a bean that is not ready never holds up the ones behind it."""
     # normalised into a local copy: the state is assigned only after every lander read succeeded, so a failed read leaves the file as it was
     registered = fc.normalize_registered(state.get('registered'))
+    before = dict(registered)
     check_registrations(registered, state, lines)
+    for bean, entry in before.items():       # check_registrations cleared these: the lander dropped or refused the tip
+        if bean not in registered and entry.get('tip') and not registered_on_main_for(bean, entry, lines):
+            throughput({'bean': bean, 'tip': entry['tip'], 'kind': 'closed', 'at': fc.now(), 'reason': 'dropped'})
+    reap_registrations(state, registered)
     spent = state.setdefault('spent', {})
+    registering = state.setdefault('registering', {})
+    candidates = []
     for rec in records():
-        bean = rec['bean']
-        worktrees = glob.glob(str(WORKTREES / f'{bean}-coder-*'))
-        if not worktrees:
+        try:
+            candidate = land_one(rec, lines, state, registered, registering, spent)
+        except Exception as err:  # noqa: BLE001 - one bean's failure never stops the beans behind it
+            log(f'{rec.get("bean")}: land failed for this bean ({type(err).__name__}: {str(err)[:200]}); going on')
             continue
-        tip = run(['git', '-C', worktrees[0], 'rev-parse', 'HEAD']).stdout.strip()
-        receipts = read_receipts(bean)
-        entry = registered.get(bean)
-        on_main = bool(entry) and registered_on_main_for(bean, entry, lines)
-        in_flight = bean in registered
-        busy = lander_busy() if not on_main else False
-        needed = []
-        if not (on_main or in_flight or busy or tip in spent.get(bean, ())):   # land_action would not look at receipts otherwise
-            try:
-                needed, _ = fc.admission(receipts, tip, lambda: critical_for(bean, worktrees[0], tip), is_carbon_rostered)
-            except RosterUnreadable as err:
-                write_team_note(bean, 'lander-notice.md', f'# {bean}: could not read the lander roster ({err}); not registering {tip} yet, will retry\n')
-                log(f'{bean}: lander roster unreadable, not ready and not spent: {err}')
-                continue
-        action = fc.land_action(bean, tip, receipts, needed, on_main, in_flight, busy, spent=spent.get(bean, ()))
-        if action == 'dissolve':
-            background([str(HERE / 'rex-team'), 'dissolve', bean, '--abandon'], 'conductor-dissolve')
-            registered.pop(bean, None)
-            log(f'{bean} is on main: dissolving its team')
-            continue
-        if action == 'register':
+        if candidate:
+            candidates.append(candidate)
+    running = bool(registering)
+    if candidates and not running:
+        try:
+            alive = live_launchers()       # a launch the state file lost (failed save) is still running: never start a second
+        except Exception as err:  # noqa: BLE001 - cannot tell: assume one runs
+            log(f'could not list launcher processes ({type(err).__name__}); starting nothing this tick')
+            alive = ['?']
+        for launcher in alive:
+            if isinstance(launcher, dict):
+                handle_lost_launcher(state, launcher)
+        running = bool(alive) or lander_busy()                 # fleet-land.sh of an earlier registration still runs on the lander
+    started, adopted = None, set()    # adopted also holds beans the lander holds at another tip: neither is idle waiting
+    if candidates and not running:
+        for cand in fc.order_registrations(candidates, fc.now()):
+            bean, tip = cand['bean'], cand['tip']
             held = lander_tip_state(bean, tip)
             if held == 'same':
                 registered[bean] = {'tip': tip, 'at': fc.now()}
+                adopted.add(bean)
+                throughput({'bean': bean, 'tip': tip, 'kind': 'registered', 'at': fc.now(), 'adopted': True})
                 log(f'{bean} is already registered on the lander at {tip[:10]}: tracking it')
                 continue
             if held == 'other':
+                adopted.add(bean)
                 log(f'{bean}: the lander holds an older tip; waiting for it to land or drop before registering {tip[:10]}')
                 continue
             try:
-                done = run([str(HERE / 'factory-land'), bean, tip], timeout=600, check=False)
-            except Exception as err:  # a timeout or a failed launch: nothing was confirmed, keep the tip for a retry, go on to the next bean
-                fc.note_failure(state, 'register', bean, str(err))
-                write_team_note(bean, 'lander-notice.md', f'# {bean}: registration of {tip} did not finish ({type(err).__name__}: timed out or failed to launch; will retry)\n')
-                log(f'{bean} registration timed out or failed to launch (will retry, tip not spent): {type(err).__name__}: {str(err)[:200]}')
+                start_registration(bean, tip, state)
+            except Exception as err:  # noqa: BLE001 - nothing was launched: keep the tip for a retry and try the next bean
+                note_register_failure(state, bean, tip, str(err),
+                                      f'# {bean}: registration of {tip} did not start ({type(err).__name__}; will retry)\n')
+                log(f'{bean} registration did not start (will retry, tip not spent): {type(err).__name__}: {str(err)[:200]}')
                 continue
-            if done.returncode == 0:
-                fc.note_success(state, 'register', bean)
-                registered[bean] = {'tip': tip, 'at': fc.now()}
-                log(f'{bean} registered at {tip[:10]}: {done.stdout.strip()[-120:]}')
-                return f'registered {bean}'
-            if fc.is_refusal_exit(done.returncode):
-                reason = done.stderr.strip()[-1500:] or f'factory-land refused with exit {done.returncode}'
-                fc.apply_outcome(state, bean, tip, ('clear', reason))
-                key = f'refused:{bean}:{(tip or "")[:10]}'
-                fc.enqueue_alert(state, key, bean, 'lander_refused', reason)
-                report_refusal(bean, tip, reason)
-                log(f'{bean} refused by factory-land rc={done.returncode} at {tip[:10]}: {reason[:300]}')
-                continue
-            # transient: retried on a later tick, but it must not block the beans behind it
-            reason = done.stderr.strip()[-600:] or f'factory-land exited {done.returncode}'
-            fc.note_failure(state, 'register', bean, reason)
-            write_team_note(bean, 'lander-notice.md', f'# {bean}: registration of {tip} failed (exit {done.returncode}, will retry)\n\n{reason}\n')
-            log(f'{bean} registration failed (transient, will retry) rc={done.returncode}: {reason[:300]}')
-            continue
-    return 'nothing to land'
+            started = bean
+            break
+    throughput({'kind': 'sample', 'at': fc.now(), 'busy': bool(running or started),
+                'waiting': sum(1 for c in candidates if c['bean'] not in adopted and c['bean'] != started)})
+    return f'registering {started}' if started else 'nothing to land'
 
 
 # --- restamp (app4-6e6g) ----------------------------------------------------------------------------------------
@@ -586,7 +829,7 @@ def restamp(lines, state):
     for rec in records():
         bean = rec['bean']
         worktrees = glob.glob(str(WORKTREES / f'{bean}-coder-*'))
-        if not worktrees or bean in registered:
+        if not worktrees or bean in registered or bean in (state.get('registering') or {}):
             continue
         wt = worktrees[0]
         try:

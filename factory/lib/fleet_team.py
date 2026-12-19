@@ -7,6 +7,8 @@ import re
 import unicodedata
 from pathlib import Path
 
+import fleet_slots  # noqa: E402
+
 BEAN_RE = re.compile(r'app4-[a-z0-9]{4}')
 FREE_ROUTER_CODER = 'coder-kilo-free'
 BUSY = {'working', 'blocked'}
@@ -251,3 +253,32 @@ def settle_pi_trust(capture, send_keys, worktree, tries=15, sleep=None):
 def live_beans(state_dir):
     """Beans whose team has seats running: every team except the parked ones. The cap counts only these."""
     return [bean for bean in team_beans(state_dir) if not read_record(state_dir, bean).get('parked')]
+
+
+class FleetTeamFiles:
+    """TeamFilesPort implementation for fleet_team using real team directories."""
+    def __init__(self, teams_dir):
+        self.teams_dir = Path(teams_dir)
+
+    def for_bean(self, bean):
+        return fleet_slots.BeanTeamFiles(self.teams_dir / bean)
+
+
+def slot_beans(state_dir, registered, teams_dir):
+    """Return beans that hold a slot (not parked, not registered, not waiting for foreman, not founder pending).
+
+    Args:
+        state_dir: Path to the state directory containing team records
+        registered: Dict of registered beans from conductor-state.json (or {} if unavailable)
+        teams_dir: Path to the teams directory (~/.rex-fleet/teams)
+
+    Returns:
+        List of bean IDs that hold a slot.
+    """
+    team_files = FleetTeamFiles(teams_dir)
+    holding = []
+    for bean in team_beans(state_dir):
+        record = read_record(state_dir, bean)
+        if fleet_slots.holds_slot(bean, record, registered, team_files.for_bean(bean)):
+            holding.append(bean)
+    return holding

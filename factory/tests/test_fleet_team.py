@@ -61,6 +61,82 @@ class Spawn(unittest.TestCase):
         plan = ft.plan_spawn('app4-jet7', 'coder-kilo-free', ENV, existing=[])
         self.assertIn('app4-jet7-coder-kilo-free', [m['seat'] for m in plan['members']])
 
+    def test_live_beans_still_means_non_parked(self):
+        # U3/D3 pin: live_beans returns non-parked only, regardless of registration/freeing records
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            (state / 'teams').mkdir()
+            teams_dir = Path(tmp) / 'teams'
+            teams_dir.mkdir()
+            for bean in ['app4-aaaa', 'app4-bbbb', 'app4-cccc']:
+                plan = ft.plan_spawn(bean, None, ENV, existing=[])
+                ft.write_record(state, plan)
+            # park one
+            rec = ft.read_record(state, 'app4-bbbb')
+            rec['parked'] = True
+            ft.write_record(state, rec)
+            live = ft.live_beans(state)
+            self.assertEqual(sorted(live), ['app4-aaaa', 'app4-cccc'])
+
+    def test_pi_counts_ignores_slot_freeing(self):
+        # U3: pi_counts uses live_beans (non-parked), so a registered team's pi seat still counts
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            (state / 'teams').mkdir()
+            env = dict(ENV, FLEET_TEAM_ROLES='spec-sonnet:claude spec-terra:codex spec-agy:agy',
+                       FLEET_TEAM_CODERS='coder-kilo-paid:kilo coder-pi-qwen:pi')
+            for bean in ['app4-aaaa', 'app4-bbbb']:
+                plan = ft.plan_spawn(bean, 'coder-pi-qwen', env, existing=[])
+                ft.write_record(state, plan)
+            # register app4-bbbb (frees slot) but pi_counts still uses live_beans (non-parked)
+            counts = ft.pi_counts(state)
+            self.assertEqual(counts.get('coder-pi-qwen'), 2)
+
+    def test_plan_spawn_cap_counts_only_slot_holders(self):
+        # U3: cap 3, 3 teams one registered -> slot_beans returns 2, spawn plans; all 3 holding -> refused
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            (state / 'teams').mkdir()
+            teams_dir = Path(tmp) / 'teams'
+            teams_dir.mkdir()
+            for bean in ['app4-aaaa', 'app4-bbbb', 'app4-cccc']:
+                plan = ft.plan_spawn(bean, None, ENV, existing=[])
+                ft.write_record(state, plan)
+                (teams_dir / bean).mkdir(parents=True, exist_ok=True)
+                (teams_dir / bean / 'decisions.md').write_text('d')
+            # slot_beans: all 3 hold slots (none registered)
+            all_holding = ft.slot_beans(state, {}, teams_dir)
+            self.assertEqual(len(all_holding), 3)
+            with self.assertRaisesRegex(ft.TeamError, 'FLEET_MAX_TEAMS'):
+                ft.plan_spawn('app4-dddd', None, ENV, existing=all_holding)
+            # register one -> only 2 hold slots -> spawn succeeds
+            registered = {'app4-aaaa': {'tip': 'abc', 'at': 1000}}
+            holding = ft.slot_beans(state, registered, teams_dir)
+            self.assertEqual(len(holding), 2)
+            plan = ft.plan_spawn('app4-dddd', None, ENV, existing=holding)
+            self.assertEqual(plan['bean'], 'app4-dddd')
+
+    def test_spawn_refuses_a_bean_that_already_has_a_registered_team(self):
+        # U3: a registered bean with a team is still refused as duplicate (taken check)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            (state / 'teams').mkdir()
+            plan = ft.plan_spawn('app4-jet7', None, ENV, existing=[])
+            ft.write_record(state, plan)
+            registered = {'app4-jet7': {'tip': 'abc', 'at': 1000}}
+            teams_dir = Path(tmp) / 'teams'
+            teams_dir.mkdir()
+            (teams_dir / 'app4-jet7').mkdir(parents=True, exist_ok=True)
+            (teams_dir / 'app4-jet7' / 'decisions.md').write_text('d')
+            existing = ft.slot_beans(state, registered, teams_dir)  # app4-jet7 freed by registration
+            # but taken check still blocks: app4-jet7 in existing OR taken
+            with self.assertRaisesRegex(ft.TeamError, 'already has a team'):
+                ft.plan_spawn('app4-jet7', None, ENV, existing=existing, taken=['app4-jet7'])
+
     def test_an_unknown_coder_is_refused(self):
         with self.assertRaisesRegex(ft.TeamError, 'unknown coder'):
             ft.plan_spawn('app4-jet7', 'coder-nope', ENV, existing=[])
