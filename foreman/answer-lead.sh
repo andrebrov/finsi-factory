@@ -5,7 +5,11 @@
 # team sits idle (6 spec teams lost 1-4 h on 2026-12-19). This script sends it and checks the receipt.
 set -euo pipefail
 b="$1"; cd ~/finsi-os
-out=$(timeout 100 tools/herdr-fleet/bin/rex-team run "app4-$b" --self spec-sonnet 2>&1 | tail -1)
+rc=0
+raw=$(timeout 100 tools/herdr-fleet/bin/rex-team run "app4-$b" --self spec-sonnet 2>&1) || rc=$?
+# exit 4 is the normal self_task result (not a failure); 0 is a stage outcome; anything else is a real error
+case "$rc" in 0|4) ;; *) echo "rex-team run failed rc=$rc: $(printf '%s' "$raw" | tail -2)" >&2; exit 3;; esac
+out=$(printf '%s\n' "$raw" | tail -1)
 case "$out" in
   *'"outcome": "self_task"'*)
     prompt=$(printf '%s' "$out" | python3 -c 'import sys,json;print(json.load(sys.stdin)["prompt"])')
