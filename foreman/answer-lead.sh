@@ -13,7 +13,11 @@ out=$(printf '%s\n' "$raw" | tail -1)
 case "$out" in
   *'"outcome": "self_task"'*)
     prompt=$(printf '%s' "$out" | python3 -c 'import sys,json;print(json.load(sys.stdin)["prompt"])')
-    r=$(timeout 100 tools/herdr-fleet/bin/rex-team send "app4-$b" spec-sonnet "$prompt" 2>&1 | head -1)
+    src=0
+    rawsend=$(timeout 100 tools/herdr-fleet/bin/rex-team send "app4-$b" spec-sonnet "$prompt" 2>&1) || src=$?
+    # no `| head -1` on the command itself: a closed pipe sends SIGPIPE and pipefail+set -e then aborts silently
+    r=$(printf '%s\n' "$rawsend" | sed -n 1p)
+    [ "$src" = 0 ] || { echo "rex-team send failed rc=$src: $r" >&2; exit 2; }
     case "$r" in DELIVERED*) echo "DELIVERED self_task to the lead of app4-$b";; *) echo "NOT DELIVERED: $r" >&2; exit 2;; esac;;
   *) echo "outcome: $out";;
 esac
