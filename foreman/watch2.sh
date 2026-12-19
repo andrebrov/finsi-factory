@@ -23,7 +23,7 @@ while true; do
   done
   for t in ~/.rex-fleet/teams/app4-*/needs-you.md; do [ -f $t ] || continue; d=$(dirname $t); b=$(basename $d); if [ ! -f $d/decisions.md ] || [ $t -nt $d/decisions.md ]; then emit "TEAM WAITING ON FOREMAN: $b $(stat -f %m $t)"; fi; done
   for ev in ~/.rex-fleet/teams/app4-*/events.log; do [ -f $ev ] || continue; d=$(dirname $ev); b=$(basename $d)
-    last=$(tail -n 1 $ev); case "$last" in *self_task*) age=$(( $(date +%s) - $(stat -f %m $ev) )); [ "$age" -gt 900 ] && [ ! -f $d/stage1r2.done ] && emit "LEAD STALLED AT self_task (${age}s, nobody ran the prompt): $b: deliver with rex-team send $b spec-sonnet <its latest prompt-spec-sonnet-*.md>";; esac
+    last=$(tail -n 1 $ev); case "$last" in *self_task*) age=$(( $(date +%s) - $(stat -f %m $ev) )); [ "$age" -gt 900 ] && [ ! -f $d/stage1r2.done ] && emit "LEAD STALLED AT self_task (over 15 min, nobody ran the prompt): $b: deliver with rex-team send $b spec-sonnet <its latest prompt-spec-sonnet-*.md>";; esac
   done
   M=andreis-macbook-pro-2-rex.tailb9f30f.ts.net
   blk=$(rex -S $M run --focus=false -- sh -c 'ls -t /Users/andreirebrov/.herdr/lead-mail/to-foreman | head -1; sleep 5' 2>/dev/null | grep -o 'block:[0-9a-f-]*' | head -1); sleep 2
