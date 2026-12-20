@@ -2,11 +2,23 @@
 # overnight watcher: prints one line per NEW event; dedupes by key files under /tmp/claude-501/overnight/seen
 set -uo pipefail
 cd ~/finsi-os
+# singleton: a new watcher takes over from the previous one (2026-12-20: re-arming after each 5-minute expiry left up to 7 copies running)
+LOCK=${WATCH2_LOCK:-/tmp/claude-501/overnight/watch2.pid}
+old=$(cat "$LOCK" 2>/dev/null) || old=""
+if [ -n "$old" ] && [ "$old" != "$$" ] && ps -p "$old" -o command= 2>/dev/null | grep -q 'watch2'; then
+  kill "$old" || echo "watch2: could not stop previous watcher $old (already gone?)" >&2
+fi
+echo $$ > "$LOCK"
+[ -z "${WATCH2_LOCK_ONLY:-}" ] || exit 0   # test hook: stop after taking the lock
+ALARM="$(dirname "$0")/lander-alarm.sh"; [ -x "$ALARM" ] || ALARM=/tmp/claude-501/overnight/lander-alarm.sh
 R=~/.local/share/fleet-reports; S=/tmp/claude-501/overnight/seen; mkdir -p $S
 BEANS="8328:app4-8328-coder-kilo-paid cax6:app4-cax6-coder-agent ng9a:app4-ng9a-coder-agent iood:app4-iood-coder-agent i36z:app4-i36z-coder-agent 56xq:app4-56xq-coder-agent ic5i:app4-ic5i-coder-agent"
 emit(){ k=$(printf '%s' "$1" | md5 -q); [ -e $S/$k ] || { touch $S/$k; echo "$1"; }; }
 while true; do
+  [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] || exit 0   # a newer watcher took over
   git fetch -q origin main 2>/dev/null
+  st=$(ssh -i ~/.ssh/factory_lander_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 lander@91.99.42.179 'export PATH=$PATH:$HOME/.local/bin:$HOME/app4/tools/herdr-fleet/bin; fleet-batch-land status 2>&1' 2>/dev/null) || st=""
+  if [ -n "$st" ] && [ -x "$ALARM" ]; then a=$(printf '%s' "$st" | "$ALARM") || a=""; [ -z "$a" ] || emit "$a $(date -u +%Y%m%dT%H)"; fi
   for pair in $BEANS; do
     b=${pair%%:*}; wt=${pair##*:}
     w=$(ls -d ~/.rex-fleet/worktrees/finsi-os/${wt}* 2>/dev/null | head -1); [ -n "$w" ] || continue
