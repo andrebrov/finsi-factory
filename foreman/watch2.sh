@@ -10,6 +10,7 @@ if [ -n "$old" ] && [ "$old" != "$$" ] && ps -p "$old" -o command= 2>/dev/null |
 fi
 echo $$ > "$LOCK"
 [ -z "${WATCH2_LOCK_ONLY:-}" ] || exit 0   # test hook: stop after taking the lock
+GUARD="$(dirname "$0")/main-guard.sh"; [ -x "$GUARD" ] || GUARD=/tmp/claude-501/overnight/main-guard.sh
 ALARM="$(dirname "$0")/lander-alarm.sh"; [ -x "$ALARM" ] || ALARM=/tmp/claude-501/overnight/lander-alarm.sh
 R=~/.local/share/fleet-reports; S=/tmp/claude-501/overnight/seen; mkdir -p $S
 BEANS="8328:app4-8328-coder-kilo-paid cax6:app4-cax6-coder-agent ng9a:app4-ng9a-coder-agent iood:app4-iood-coder-agent i36z:app4-i36z-coder-agent 56xq:app4-56xq-coder-agent ic5i:app4-ic5i-coder-agent"
@@ -17,6 +18,14 @@ emit(){ k=$(printf '%s' "$1" | md5 -q); [ -e $S/$k ] || { touch $S/$k; echo "$1"
 while true; do
   [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] || exit 0   # a newer watcher took over
   git fetch -q origin main 2>/dev/null
+  # a commit on main that the lander did not make skipped every gate (2026-12-20: bwvy, ~6 h lost); alarm the moment it appears
+  cur=$(git rev-parse origin/main 2>/dev/null) || cur=""
+  last=$(cat "$S/main.last" 2>/dev/null) || last=""
+  if [ -n "$cur" ] && [ -n "$last" ] && [ "$last" != "$cur" ] && [ -x "$GUARD" ]; then
+    g=$("$GUARD" "$last" 2>&1) || g="main-guard failed: $g"
+    [ -z "$g" ] || while IFS= read -r line; do emit "$line"; done <<< "$g"
+  fi
+  [ -z "$cur" ] || printf '%s' "$cur" > "$S/main.last"
   st=$(ssh -i ~/.ssh/factory_lander_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 lander@91.99.42.179 'export PATH=$PATH:$HOME/.local/bin:$HOME/app4/tools/herdr-fleet/bin; fleet-batch-land status 2>&1' 2>/dev/null) || st=""
   if [ -n "$st" ] && [ -x "$ALARM" ]; then
     a=$(printf '%s' "$st" | "$ALARM") || a=""
