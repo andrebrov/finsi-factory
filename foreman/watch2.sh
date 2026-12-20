@@ -18,7 +18,13 @@ while true; do
   [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] || exit 0   # a newer watcher took over
   git fetch -q origin main 2>/dev/null
   st=$(ssh -i ~/.ssh/factory_lander_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 lander@91.99.42.179 'export PATH=$PATH:$HOME/.local/bin:$HOME/app4/tools/herdr-fleet/bin; fleet-batch-land status 2>&1' 2>/dev/null) || st=""
-  if [ -n "$st" ] && [ -x "$ALARM" ]; then a=$(printf '%s' "$st" | "$ALARM") || a=""; [ -z "$a" ] || emit "$a $(date -u +%Y%m%dT%H)"; fi
+  if [ -n "$st" ] && [ -x "$ALARM" ]; then
+    a=$(printf '%s' "$st" | "$ALARM") || a=""
+    # a candidate that has just appeared is not idle yet: alarm only on the 2nd consecutive poll that shows the same alarm
+    if [ -z "$a" ]; then : > "$S/alarm.prev"; else
+      if [ "$(cat "$S/alarm.prev" 2>/dev/null)" = "$a" ]; then emit "$a $(date -u +%Y%m%dT%H)"; fi
+      printf '%s' "$a" > "$S/alarm.prev"; fi
+  fi
   for pair in $BEANS; do
     b=${pair%%:*}; wt=${pair##*:}
     w=$(ls -d ~/.rex-fleet/worktrees/finsi-os/${wt}* 2>/dev/null | head -1); [ -n "$w" ] || continue
