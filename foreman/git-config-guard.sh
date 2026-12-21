@@ -4,9 +4,11 @@
 # worked on that worktree (git rev-parse --show-toplevel lied) and every registration failed ("every worktree is redirected").
 set -euo pipefail
 repo=${1:-$HOME/finsi-os}
-v=$(git -C "$repo" config --file "$repo/.git/config" --get core.worktree 2>/dev/null) || v=""
+rc=0; v=$(git -C "$repo" config --file "$repo/.git/config" --get core.worktree) || rc=$?
+# git config exits 1 when the key is unset (a result); anything else means the tool failed and must not read as a clean config
+case "$rc" in 0|1) ;; *) echo "git-config-guard: git config failed rc=$rc for $repo; check the path and rerun" >&2; exit 1;; esac
 # hk (the hook runner) sets core.worktree while a pre-push runs and clears it when it ends; a value with NO hk process running is a
 # leftover from a crashed run and refuses every later registration (2026-12-21: 65sc left it, qa4e was refused)
-if [ -n "$v" ] && pgrep -f 'hk run pre-push' >/dev/null 2>&1; then v=""; fi
+if [ -n "$v" ] && pgrep -f "${GUARD_HK_PATTERN:-hk run pre-push}" >/dev/null; then v=""; fi
 [ -z "$v" ] || echo "SHARED GIT CONFIG core.worktree IS SET to $v: every worktree of $repo is redirected and registrations fail; unset it with: git -C $repo config --file $repo/.git/config --unset core.worktree (then find the seat that set it)"
 exit 0
