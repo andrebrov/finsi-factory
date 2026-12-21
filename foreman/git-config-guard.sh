@@ -10,5 +10,11 @@ case "$rc" in 0|1) ;; *) echo "git-config-guard: git config failed rc=$rc for $r
 # hk (the hook runner) sets core.worktree while a pre-push runs and clears it when it ends; a value with NO hk process running is a
 # leftover from a crashed run and refuses every later registration (2026-12-21: 65sc left it, qa4e was refused)
 if [ -n "$v" ] && pgrep -f "${GUARD_HK_PATTERN:-hk run pre-push}" >/dev/null; then v=""; fi
+if [ -n "$v" ] && [ "${GUARD_FIX:-0}" = 1 ]; then
+  # no hk is running (checked above), so the value is the leftover of a finished or killed pre-push: clear it and say so
+  git -C "$repo" config --file "$repo/.git/config" --unset core.worktree
+  echo "git-config-guard: cleared leftover core.worktree=$v (no hk pre-push was running); registrations no longer refuse on it"
+  exit 0
+fi
 [ -z "$v" ] || echo "SHARED GIT CONFIG core.worktree IS SET to $v: every worktree of $repo is redirected and registrations fail; unset it with: git -C $repo config --file $repo/.git/config --unset core.worktree (then find the seat that set it)"
 exit 0

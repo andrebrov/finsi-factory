@@ -19,7 +19,7 @@ while true; do
   [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] || exit 0   # a newer watcher took over
   git fetch -q origin main 2>/dev/null
   # a seat that sets core.worktree in the shared git config redirects EVERY worktree (2026-12-21 09:59Z)
-  gcg=$("$(dirname "$0")/git-config-guard.sh" 2>/dev/null) || gcg=""; [ -z "$gcg" ] || emit "$gcg $(date -u +%Y%m%dT%H)"
+  gcg=$(GUARD_FIX=1 "$(dirname "$0")/git-config-guard.sh" 2>/dev/null) || gcg=""; [ -z "$gcg" ] || emit "$gcg $(date -u +%Y%m%dT%H)"
   # a commit on main that the lander did not make skipped every gate (2026-12-20: bwvy, ~6 h lost); alarm the moment it appears
   cur=$(git rev-parse origin/main 2>/dev/null) || cur=""
   last=$(cat "$S/main.last" 2>/dev/null) || last=""
