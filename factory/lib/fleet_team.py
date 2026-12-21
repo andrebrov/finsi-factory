@@ -4,6 +4,7 @@ Pure decisions only; bin/rex-team runs them against rex-fleet and git. Python 3.
 """
 import json
 import re
+import subprocess
 import unicodedata
 from pathlib import Path
 
@@ -38,8 +39,10 @@ def _models(env):
     return out
 
 
-def plan_spawn(bean, coder, env, existing, taken=None, title=None, sessions=None, pi_counts=None):
-    """Return {'bean', 'members', 'roster', 'pins'} or raise TeamError. Touches nothing."""
+def plan_spawn(bean, coder, env, existing, taken=None, title=None, sessions=None, pi_counts=None, no_spec=False):
+    """Return {'bean', 'members', 'roster', 'pins'} or raise TeamError. Touches nothing.
+
+    no_spec (app4-uy92): the team is the coder alone, no spec seats; the record says so (`no_spec`)."""
     if not BEAN_RE.fullmatch(bean or ''):
         raise TeamError(f'{bean!r} is not a bean id (app4-xxxx)')
     if bean in existing or bean in (taken or []):
@@ -47,7 +50,7 @@ def plan_spawn(bean, coder, env, existing, taken=None, title=None, sessions=None
     cap = int(env.get('FLEET_MAX_TEAMS', '3') or 3)
     if len(existing) >= cap:
         raise TeamError(f'{len(existing)} teams are live, the FLEET_MAX_TEAMS cap; dissolve one first')
-    roles = _tokens(env, 'FLEET_TEAM_ROLES')
+    roles = {} if no_spec else _tokens(env, 'FLEET_TEAM_ROLES')
     coders = _tokens(env, 'FLEET_TEAM_CODERS')
     coder = coder or 'coder-kilo-paid'
     if coder in ('pi', 'coder-pi'):
@@ -65,9 +68,46 @@ def plan_spawn(bean, coder, env, existing, taken=None, title=None, sessions=None
         'roster': ' '.join(f"{m['seat']}:{m['kind']}" for m in members),
         'pins': ' '.join(f"{m['seat']}={m['model']}" for m in members if m['model']),
     }
+    if no_spec:
+        plan['no_spec'] = True
     if title is not None:
         plan['session'] = session_name(title, sessions or [])
     return plan
+
+
+SPEC_WAIVER_LINE = 'Spec stage: waived'
+DELTA_RE = re.compile(r'openspec/changes/([a-z0-9][a-z0-9-]*)')
+DELTA_FILES = ('proposal.md', 'design.md', 'tasks.md')
+
+
+def spec_waived(body):
+    """True when the bean body carries the owning record that waives the spec stage: a line that is exactly
+    `Spec stage: waived` (app4-uy92; a record in the bean, never a flag)."""
+    return any(line.strip() == SPEC_WAIVER_LINE for line in (body or '').splitlines())
+
+
+def delta_ids(body):
+    """OpenSpec change ids the bean body names, in order, each once ('archive' is a folder, not a change)."""
+    seen = []
+    for found in DELTA_RE.findall(body or ''):
+        if found != 'archive' and found not in seen:
+            seen.append(found)
+    return seen
+
+
+def read_delta(root, body):
+    """The text of every OpenSpec delta file of every change the bean names. A named change with no folder is an error:
+    a coder started without the spec it was told about would guess."""
+    parts = []
+    for change in delta_ids(body):
+        folder = Path(root) / 'openspec' / 'changes' / change
+        if not folder.is_dir():
+            raise TeamError(f'the bean names openspec/changes/{change} but {folder} does not exist')
+        files = [folder / n for n in DELTA_FILES] + sorted((folder / 'specs').glob('**/spec.md'))
+        for path in files:
+            if path.is_file():
+                parts.append(f'### openspec/changes/{change}/{path.relative_to(folder)}\n\n{path.read_text().rstrip()}\n')
+    return '\n'.join(parts)
 
 
 STOP_WORDS = frozenset('a an and are as at be by for from in into is it its must not of on or the to with without'.split())
@@ -116,6 +156,58 @@ def pi_counts(state_dir):
     return counts
 
 
+MAIN_PATCH_DAYS = 14
+
+
+def patch_ids(text):
+    """{commit: patch-id} for a `git log -p` stream, through `git patch-id --verbatim` (whitespace-sensitive: a whitespace-only
+    difference is a different patch). None when git patch-id fails."""
+    done = subprocess.run(['git', 'patch-id', '--verbatim'], input=text, capture_output=True, text=True)
+    if done.returncode != 0:
+        return None
+    ids = {}
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            ids[parts[1]] = parts[0]
+    return ids
+
+
+def main_patch_ids(git):
+    """Patch-ids of the non-merge commits on origin/main in the last 14 days (the lander rebases and cherry-picks, so a landed
+    commit has a new sha and the same patch-id). `git(*args, cwd=None)` returns a CompletedProcess. None when unreadable."""
+    log = git('log', '-p', '--no-merges', f'--since={MAIN_PATCH_DAYS} days ago', 'origin/main')
+    if log.returncode != 0:
+        return None
+    ids = patch_ids(log.stdout)
+    return None if ids is None else set(ids.values())
+
+
+def unlanded_ahead(git, path, seat, main_ids):
+    """How many commits that dissolving `seat` would delete are not on main by patch-id: those above origin/main on HEAD and on
+    every fleet/rex-<seat> and fleet/rex-<seat>-* branch (the branches dissolve removes). A merge or empty commit has no patch-id
+    and counts as unlanded. None when anything cannot be read (the caller refuses rather than guessing)."""
+    if main_ids is None:
+        return None
+    refs = git('for-each-ref', '--format=%(refname)', f'refs/heads/fleet/rex-{seat}', f'refs/heads/fleet/rex-{seat}-*', cwd=path)
+    if refs.returncode != 0:
+        return None
+    unlanded = set()
+    for ref in ['HEAD'] + refs.stdout.split():
+        listed = git('rev-list', f'origin/main..{ref}', cwd=path)
+        if listed.returncode != 0:
+            return None
+        commits = listed.stdout.split()
+        if not commits:
+            continue
+        shown = git('log', '-p', f'origin/main..{ref}', cwd=path)
+        ids = patch_ids(shown.stdout) if shown.returncode == 0 else None
+        if ids is None:
+            return None
+        unlanded.update(c for c in commits if ids.get(c) not in main_ids)
+    return len(unlanded)
+
+
 def dissolve_blockers(status, abandon):
     """One line per reason a team may not dissolve. `status` rows: seat, dirty, ahead, state (None = could not measure)."""
     out = []
@@ -131,7 +223,7 @@ def dissolve_blockers(status, abandon):
         if row['dirty']:
             out.append(f"{seat} has {row['dirty']} uncommitted file(s)")
         if row['ahead']:
-            out.append(f"{seat} has {row['ahead']} commit(s) not on origin/main")
+            out.append(f"{seat} has {row['ahead']} commit(s) not on origin/main by patch-id")
     return out
 
 

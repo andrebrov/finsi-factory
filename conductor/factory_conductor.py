@@ -16,8 +16,9 @@ import time
 import fleet_review_risk as frr  # same lib directory; the lander's own path rules, never copied
 
 MAX_TEAMS = 7
-RELEASE_WAIT_SECONDS = 20 * 60
-RELEASE_MIN_GAP_SECONDS = 2 * 3600
+DEFAULT_CODER = 'coder-pi-qwen'   # founder 2026-12-21: local model for coder (coder-kilo-free, the free router, is out of quota; coder-kilo-paid costs money)
+RELEASE_WAIT_SECONDS = 5 * 60   # founder 2026-12-21: the lead no longer mails stop/hold/wait per release, so a long wait is dead time
+RELEASE_MIN_GAP_SECONDS = 1 * 3600   # founder 2026-12-21: release within about an hour of a landing batch (was 2 h)
 PLAN_STALE_SECONDS = 6 * 3600
 BEAN_RE = re.compile(r'app4-[a-z0-9]{4}')
 STOP_RE = re.compile(r'\b(stop|hold|wait|do not release|don\'t release|not now)\b', re.I)
@@ -437,6 +438,50 @@ def bean_in_flight(status_text, bean):
             break
         live.append(line)
     return any(f'{bean}--' in line for line in live)
+
+
+# --- dissolve a landed team (app4-2gpr) ---------------------------------------------------------------------------
+
+DISSOLVE_BACKOFF_SECONDS = 30 * 60
+DISSOLVE_ALERT_FAILURES = 3
+MAIN_PATCH_DAYS = 14
+
+
+def parse_patch_ids(text):
+    """{commit: patch-id} from `git patch-id --stable` output ('<patch-id> <commit>' per line)."""
+    ids = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            ids[parts[1]] = parts[0]
+    return ids
+
+
+def landed_verdict(commits, branch_ids, main_ids):
+    """'landed' when the branch has commits and every one has a patch-id that is on main; 'empty' when it has none above main;
+    'unlanded' for anything else, including a commit that has no patch-id at all (an empty commit): fail closed."""
+    if not commits:
+        return 'empty'
+    main = set(main_ids)
+    for commit in commits:
+        pid = branch_ids.get(commit)
+        if pid is None or pid not in main:
+            return 'unlanded'
+    return 'landed'
+
+
+def dissolve_backed_off(state, bean, now):
+    return now < (state.get('dissolve_fail') or {}).get(bean, {}).get('until', 0)
+
+
+def note_dissolve_failure(state, bean, now, line):
+    """Back the bean off for 30 minutes; the third failure queues one alert (the outbox key is per bean, so later ones are no-ops)."""
+    entry = state.setdefault('dissolve_fail', {}).setdefault(bean, {'count': 0})
+    entry['count'] += 1
+    entry['until'] = now + DISSOLVE_BACKOFF_SECONDS
+    if entry['count'] >= DISSOLVE_ALERT_FAILURES:
+        enqueue_alert(state, f'dissolve-landed:{bean}', bean, 'dissolve_failed', f'{line} (failed {entry["count"]} times)')
+    return entry['count']
 
 
 # --- repeat-failure alarm -----------------------------------------------------------------------------------------

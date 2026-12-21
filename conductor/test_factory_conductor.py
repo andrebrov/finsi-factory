@@ -2394,6 +2394,22 @@ class IdleSlotMinutes(unittest.TestCase):
         total = fc.idle_slot_minutes("no matching lines\n", '2026-12-18')
         self.assertEqual(total, 0.0)
 
+class ReleaseTimingTests(unittest.TestCase):
+    """Founder 2026-12-21 (app4-release-gap): release within about an hour of a landing batch; the lead no longer mails stop/hold/wait."""
+
+    def test_the_minimum_gap_between_releases_is_one_hour(self):
+        self.assertEqual(fc.RELEASE_MIN_GAP_SECONDS, 3600)
+
+    def test_the_plan_wait_is_five_minutes_and_longer_than_the_stop_mail_floor(self):
+        self.assertEqual(fc.RELEASE_WAIT_SECONDS, 300)
+        self.assertGreater(fc.RELEASE_WAIT_SECONDS, 60)  # stop_mails() only reads mail once the plan is 60 s old
+
+    def test_the_plan_mail_announces_the_real_wait_not_a_hard_coded_20_minutes(self):
+        src = (Path(__file__).resolve().parents[1] / 'bin' / 'factory-conductor').read_text()
+        line = next(l for l in src.splitlines() if 'The conductor releases in' in l)
+        self.assertIn('RELEASE_WAIT_SECONDS', line)
+        self.assertNotIn('20 minutes', line)
+
 
 if __name__ == '__main__':
     unittest.main()

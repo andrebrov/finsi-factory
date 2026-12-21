@@ -4,6 +4,7 @@
 Run: python3 -B -m unittest tools/herdr-fleet/tests/test_fleet_team.py
 """
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -264,7 +265,7 @@ class Record(unittest.TestCase):
 
 class Prompts(unittest.TestCase):
     ROOT = Path(__file__).resolve().parents[1] / 'prompts/factory'
-    ALLOWED = {'bean', 'dir', 'review_file', 'done_file', 'round', 'review_files', 'tools'}
+    ALLOWED = {'bean', 'dir', 'review_file', 'done_file', 'round', 'review_files', 'tools', 'body', 'delta'}
     EXTRA = {'08-restamp': {'who', 'old_tip', 'tip', 'receipt'}}   # app4-6e6g: the restamp prompt is rendered by the conductor, not by rex-team
 
     def test_every_stage_has_a_template(self):
@@ -549,6 +550,111 @@ class PiBalance(unittest.TestCase):
                 plan['parked'] = parked
                 ft.write_record(state, plan)
             self.assertEqual(ft.pi_counts(state), {'coder-pi-qwen': 1, 'coder-pi-inkling': 1})
+
+
+class LandedByPatchId(unittest.TestCase):
+    """app4-2gpr: a member's `ahead` counts only commits not landed on origin/main by patch-id (real git; the lander cherry-picks)."""
+    ENVG = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t',
+            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null', 'PATH': '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin'}
+
+    def g(self, cwd, *args):
+        return subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True, env=self.ENVG)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(root / 'o.git')], check=True, env=self.ENVG)
+        self.repo = root / 'repo'
+        subprocess.run(['git', 'clone', '-q', str(root / 'o.git'), str(self.repo)], check=True, env=self.ENVG, capture_output=True)
+        self.g(self.repo, 'checkout', '-q', '-b', 'main')
+        (self.repo / 'base.txt').write_text('base\n')
+        self.g(self.repo, 'add', '.')
+        self.g(self.repo, 'commit', '-q', '-m', 'base')
+        self.g(self.repo, 'push', '-q', 'origin', 'main')
+
+    def git(self, *args, cwd=None):
+        return self.g(cwd or self.repo, *args)
+
+    def seat(self, name='b-x'):
+        wt = Path(self.tmp.name) / name
+        self.g(self.repo, 'worktree', 'add', '-q', '-b', f'fleet/rex-{name}', str(wt), 'origin/main')
+        return wt
+
+    def commit(self, wt, name, text, msg=None):
+        (wt / name).write_text(text)
+        self.g(wt, 'add', name)
+        self.g(wt, 'commit', '-q', '-m', msg or f'add {name}')
+
+    def land(self, name, text):
+        self.g(self.repo, 'checkout', '-q', 'main')
+        self.commit(self.repo, name, text, msg=f'landed {name}')
+        self.g(self.repo, 'push', '-q', 'origin', 'main')
+        self.g(self.repo, 'fetch', '-q', 'origin')
+
+    def ahead(self, wt, seat='b-x'):
+        return ft.unlanded_ahead(self.git, wt, seat, ft.main_patch_ids(self.git))
+
+    def test_a_cherry_picked_commit_with_a_new_sha_is_not_a_blocker(self):
+        wt = self.seat()
+        self.commit(wt, 'a.txt', 'one\n')
+        self.land('a.txt', 'one\n')
+        self.assertNotEqual(self.g(wt, 'rev-parse', 'HEAD').stdout, self.g(self.repo, 'rev-parse', 'origin/main').stdout)
+        self.assertEqual(self.ahead(wt), 0)
+        self.assertEqual(ft.dissolve_blockers([{'seat': 'b-x', 'dirty': 0, 'ahead': self.ahead(wt), 'state': 'idle'}], False), [])
+
+    def test_an_unlanded_commit_still_blocks(self):
+        wt = self.seat()
+        self.commit(wt, 'a.txt', 'one\n')
+        self.commit(wt, 'b.txt', 'two\n')
+        self.land('a.txt', 'one\n')
+        self.assertEqual(self.ahead(wt), 1)
+
+    def test_a_whitespace_only_difference_still_blocks(self):
+        wt = self.seat()
+        self.commit(wt, 'a.txt', 'one two\n')
+        self.land('a.txt', 'one  two\n')            # same words, different whitespace: a different patch
+        self.assertEqual(self.ahead(wt), 1)
+
+    def test_an_unlanded_commit_on_a_seat_branch_that_is_not_checked_out_blocks(self):
+        wt = self.seat()
+        self.g(wt, 'checkout', '-q', '-b', 'fleet/rex-b-x-extra')
+        self.commit(wt, 'z.txt', 'never landed\n')
+        self.g(wt, 'checkout', '-q', 'fleet/rex-b-x')
+        self.assertEqual(self.ahead(wt), 1)
+
+    def test_an_unreadable_main_or_member_is_unmeasurable(self):
+        wt = self.seat()
+        self.assertIsNone(ft.unlanded_ahead(self.git, wt, 'b-x', None))
+        self.assertIsNone(ft.unlanded_ahead(self.git, Path(self.tmp.name) / 'nope', 'b-x', set()))
+        self.assertTrue(ft.dissolve_blockers([{'seat': 'b-x', 'dirty': 0, 'ahead': None, 'state': 'idle'}], False))
+
+    def test_a_dirty_landed_member_still_blocks(self):
+        wt = self.seat()
+        out = ft.dissolve_blockers([{'seat': 'b-x', 'dirty': 2, 'ahead': self.ahead(wt), 'state': 'idle'}], False)
+        self.assertEqual(len(out), 1)
+        self.assertIn('uncommitted', out[0])
+
+
+class NoSpec(unittest.TestCase):
+    """app4-uy92: one coder seat; the owning record is an exact line in the bean body."""
+
+    def test_the_plan_is_the_coder_alone_and_says_so(self):
+        plan = ft.plan_spawn('app4-jet7', 'coder-pi-qwen', ENV, existing=[], no_spec=True)
+        self.assertEqual([m['role'] for m in plan['members']], ['coder-pi-qwen'])
+        self.assertEqual(plan['roster'], 'app4-jet7-coder-pi-qwen:pi')
+        self.assertTrue(plan['no_spec'])
+
+    def test_no_spec_needs_no_spec_roles_declared(self):
+        env = {k: v for k, v in ENV.items() if k != 'FLEET_TEAM_ROLES'}
+        self.assertEqual(len(ft.plan_spawn('app4-jet7', None, env, existing=[], no_spec=True)['members']), 1)
+        with self.assertRaises(ft.TeamError):
+            ft.plan_spawn('app4-jet7', None, env, existing=[])
+
+    def test_the_waiver_is_an_exact_line_only(self):
+        self.assertTrue(ft.spec_waived('a\nSpec stage: waived\nb'))
+        for body in ('', None, 'Spec stage: waived later', 'spec stage: waived', 'not Spec stage: waived', 'Spec stage: waived.'):
+            self.assertFalse(ft.spec_waived(body), body)
 
 
 if __name__ == '__main__':

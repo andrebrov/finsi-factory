@@ -7,7 +7,7 @@
   rex-team park <bean>                   stop a READY team's seats and free its slot; keeps worktrees, branches and evidence
   rex-team review <reviewer> <file>      send a prompt file's path to one standing reviewer (opus, sol, carbon or light)
   rex-team goal <bean>                   give the team's lead seat (Sonnet) a /goal to take the bean to READY
-  rex-team start <bean> [--coder ROLE]   spawn, then goal
+  rex-team start <bean> [--coder ROLE] [--no-spec]   spawn, then goal; --no-spec is ONE coder seat, no spec stage (app4-uy92)
   rex-team run <bean> [--self ROLE]      run the spec stage: requirements, two reviews, one revision (stops for the founder);
                                          with --self, tasks for that seat come back as a prompt file to do yourself (exit 4)
   rex-team list                          teams and what would block each dissolve
@@ -91,14 +91,17 @@ def seat_states(ctx, roster, session=None):
 
 
 def measure(ctx, member, state):
+    """dirty = uncommitted files; ahead = commits (on HEAD and the seat's fleet/rex-* branches) NOT landed on origin/main by
+    patch-id. A cherry-picked, rebased commit has a new sha but is landed; sha ancestry is not the test (app4-2gpr)."""
     path = ctx.wt / member['seat']
     row = {'seat': member['seat'], 'state': state, 'dirty': 0, 'ahead': 0}
     if not path.is_dir():
         return row  # already gone: nothing to lose
     dirty = ctx.git('status', '--porcelain', cwd=path)
-    ahead = ctx.git('rev-list', '--count', 'origin/main..HEAD', cwd=path)
+    if not hasattr(ctx, 'main_ids'):
+        ctx.main_ids = ft.main_patch_ids(ctx.git)      # once per run
     row['dirty'] = len(dirty.stdout.splitlines()) if dirty.returncode == 0 else None
-    row['ahead'] = int(ahead.stdout) if ahead.returncode == 0 and ahead.stdout.strip().isdigit() else None
+    row['ahead'] = ft.unlanded_ahead(ctx.git, path, member['seat'], ctx.main_ids)
     return row
 
 
@@ -123,25 +126,45 @@ def answer_pi_trust(ctx, member, session=None):
     return ft.settle_pi_trust(capture, send, str(ctx.wt / member['seat']))
 
 
-def bean_title(ctx, bean):
-    """The bean's title, for a readable session name; None when the beans CLI cannot answer."""
+def bean_record(ctx, bean):
+    """The bean's `beans show --json` object, or None when the beans CLI cannot answer or the bean does not exist."""
     command = os.environ.get('REX_TEAM_BEANS') or 'beans'
     try:
         result = subprocess.run([command, 'show', '--json', bean], capture_output=True, text=True, timeout=30, cwd=str(ctx.root))
-        title = json.loads(result.stdout).get('title')
+        data = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    return data if isinstance(data, dict) and data.get('success') is not False else None
+
+
+def bean_title(ctx, bean):
+    """The bean's title, for a readable session name; None when the beans CLI cannot answer."""
+    title = (bean_record(ctx, bean) or {}).get('title')
     return title if isinstance(title, str) and title.strip() else None
 
 
+def nospec_goal_prompt(ctx, bean):
+    """The one coder's whole brief (app4-uy92): the bean body plus the OpenSpec delta it names. TeamError, naming the cause,
+    when the bean cannot be read or names a delta that is not there; the caller has created nothing yet."""
+    record = bean_record(ctx, bean)
+    body = (record or {}).get('body')
+    if not isinstance(body, str):
+        raise ft.TeamError(f'cannot read the bean {bean} (beans show failed); --no-spec builds the coder prompt from the bean body')
+    delta = ft.read_delta(ctx.root, body) or '(the bean names no openspec/changes/<id>; the bean body above is the whole specification)'
+    return ft.render_prompt('10-coder-no-spec', bean=bean, dir=str(team_home() / bean), body=body.strip(), delta=delta)
+
+
 def cmd_spawn(ctx, argv):
+    no_spec = '--no-spec' in argv
+    argv = [a for a in argv if a != '--no-spec']
     coder = None
     if '--coder' in argv:
         i = argv.index('--coder')
         coder = argv[i + 1] if i + 1 < len(argv) else None
         argv = argv[:i] + argv[i + 2:]
     if len(argv) != 1:
-        raise ft.TeamError('usage: rex-team spawn <bean> [--coder ROLE]')
+        raise ft.TeamError('usage: rex-team spawn <bean> [--coder ROLE] [--no-spec]')
+    goal_prompt = nospec_goal_prompt(ctx, argv[0]) if no_spec else None   # reads the bean first: nothing exists yet if it fails
     title = bean_title(ctx, argv[0])
     if title is None:
         print(f'{argv[0]}: could not read the bean title; the team goes in the {ctx.session} session', file=sys.stderr)
@@ -151,8 +174,11 @@ def cmd_spawn(ctx, argv):
     teams_dir = team_home()
     existing = ft.slot_beans(ctx.state, registered, teams_dir)
     plan = ft.plan_spawn(argv[0], coder, ctx.env, existing, taken=ft.team_beans(ctx.state), title=title,
-                         sessions=taken_sessions, pi_counts=ft.pi_counts(ctx.state))
+                         sessions=taken_sessions, pi_counts=ft.pi_counts(ctx.state), no_spec=no_spec)
     ft.write_record(ctx.state, plan)  # first, so a spawn that dies half-way can still be dissolved
+    if goal_prompt is not None:
+        (team_home() / plan['bean']).mkdir(parents=True, exist_ok=True)
+        (team_home() / plan['bean'] / '00-goal.md').write_text(goal_prompt)
     session = plan.get('session')
     ctx.run_fleet(plan['roster'], plan['pins'], 'up', session=session)
     for member in plan['members']:
@@ -430,6 +456,8 @@ def cmd_run(ctx, argv):
     if len(argv) != 1:
         raise ft.TeamError('usage: rex-team run <bean> [--self ROLE]')
     team = RealTeam(ctx, argv[0], self_role)
+    if team.record.get('no_spec'):
+        raise ft.TeamError(f'{argv[0]} is a no-spec team: it has no spec stage to run')
     result = fp.run_spec(team, argv[0], timeout=int(os.environ.get('REX_TEAM_STAGE_TIMEOUT', '2400')))
     team.log(f"spec stage: {result['outcome']} after {result['rounds']} round(s)" + (f": {result['reason']}" if result.get('reason') else ''))
     print(json.dumps(result))
@@ -444,13 +472,25 @@ def cmd_goal(ctx, argv):
         raise ft.TeamError('usage: rex-team goal <bean>')
     bean = argv[0]
     record = ft.read_record(ctx.state, bean)
-    member = next((m for m in record['members'] if m['role'] == GOAL_ROLE), None)
+    no_spec = bool(record.get('no_spec'))
+    holder = record['members'][0]['role'] if no_spec and len(record['members']) == 1 else GOAL_ROLE   # a no-spec team's one seat holds it
+    member = next((m for m in record['members'] if m['role'] == holder), None)
     if member is None:
-        raise ft.TeamError(f'{bean} has no {GOAL_ROLE} member to hold the goal')
+        raise ft.TeamError(f'{bean} has no {holder} member to hold the goal')
     team_dir = team_home() / bean
     team_dir.mkdir(parents=True, exist_ok=True)
     goal_file = team_dir / '00-goal.md'
-    goal_file.write_text(ft.render_prompt('00-goal', bean=bean, dir=str(team_dir), tools=str(HERE.parent)))
+    if no_spec:
+        if not goal_file.is_file():
+            goal_file.write_text(nospec_goal_prompt(ctx, bean))
+        if member['kind'] not in ('claude', 'codex'):   # only claude and codex have /goal: the others get the file by path
+            result = ctx.run_fleet(record['roster'], '', 'send', member['seat'], f'Read and follow the instructions in {goal_file}',
+                                   check=False, session=record.get('session'))
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            return 0 if result.returncode in (0, 77) else result.returncode
+    else:
+        goal_file.write_text(ft.render_prompt('00-goal', bean=bean, dir=str(team_dir), tools=str(HERE.parent)))
     # One short line: the condition lives in the file, so the composer never takes a long body.
     line = (f'/goal Bean {bean} is READY, or is handed to the founder in {team_dir}/needs-you.md, '
             f'exactly as defined in {goal_file}. Read that file first.')

@@ -234,12 +234,24 @@ def ceiling_env_file(cap=None):
     return str(CEILING_HOST_ENV)
 
 
+def bean_body(bean):
+    """The bean's body, or None when the beans CLI cannot answer (the bean then gets the full team)."""
+    try:
+        out = run(['beans', 'show', '--json', bean], timeout=60, check=False)
+        body = json.loads(out.stdout).get('body')
+    except Exception:
+        return None
+    return body if isinstance(body, str) else None
+
+
 def start_team(bean, ceiling_env, state):
     """Start the team detached and remember its process, so a start that dies without a team can be requeued."""
     env = dict(ENV)
     if ceiling_env:
         env['REX_TEAM_HOST_ENV'] = ceiling_env
-    argv = [str(HERE / 'rex-team'), 'start', bean, '--coder', 'coder-kilo-free']
+    argv = [str(HERE / 'rex-team'), 'start', bean, '--coder', fc.DEFAULT_CODER]
+    if fleet_team.spec_waived(bean_body(bean)):       # app4-uy92: the bean's own record waives the spec stage; one coder seat
+        argv.append('--no-spec')
     logfile = HOME / '.rex-fleet/conductor-start.log'
     with open(logfile, 'a') as handle:
         proc = subprocess.Popen(argv, stdout=handle, stderr=handle, env=env, cwd=str(REPO), start_new_session=True)
@@ -794,6 +806,100 @@ def land(lines, state):
     return f'registering {started}' if started else 'nothing to land'
 
 
+# --- dissolve a landed team (app4-2gpr) -------------------------------------------------------------------------
+
+def patch_ids(argv, cwd):
+    """{commit: patch-id} of the commits `git <argv>` prints with -p, through `git patch-id --verbatim` (the same whitespace-sensitive id rex-team's measure() uses)."""
+    shown = run(['git', '-C', str(cwd), *argv], timeout=240)
+    done = subprocess.run(['git', 'patch-id', '--verbatim'], input=shown.stdout, capture_output=True, text=True, env=ENV, timeout=240)
+    if done.returncode != 0:
+        raise RuntimeError(f'git patch-id exited {done.returncode}: {done.stderr.strip()[:200]}')
+    return fc.parse_patch_ids(done.stdout)
+
+
+def member_verdict(wt, main_ids_fn):
+    """'landed', 'empty' or 'unlanded' for one member worktree; raises when it cannot be read, is detached, or sits on a branch
+    that is not its own (`fleet/rex-<seat>` or `fleet/rex-<seat>-*`, the branches rex-team dissolve deletes)."""
+    seat = Path(wt).name
+    branch = run(['git', '-C', wt, 'symbolic-ref', '--short', '-q', 'HEAD']).stdout.strip()
+    if not (branch == f'fleet/rex-{seat}' or branch.startswith(f'fleet/rex-{seat}-')):
+        raise RuntimeError(f'{seat} is on {branch or "a detached HEAD"}, not its own branch')
+    if run(['git', '-C', wt, 'rev-list', '--merges', 'origin/main..HEAD']).stdout.split():
+        return 'unlanded'                # a merge commit has no patch-id: not provable
+    commits = run(['git', '-C', wt, 'rev-list', '--reverse', 'origin/main..HEAD']).stdout.split()
+    if not commits:
+        return 'empty'
+    return fc.landed_verdict(commits, patch_ids(['log', '-p', 'origin/main..HEAD'], wt), main_ids_fn())
+
+
+def dissolve_landed(lines, state):
+    """Founder 2026-12-20: dissolve teams as soon as the bean landed. A team is proven landed when EVERY member worktree
+    (app4-<bean>-*: the coder and the spec seats) has nothing above origin/main or only commits whose patch-id is on origin/main
+    (last 14 days; the lander rebases and cherry-picks, so shas differ). Any member with an unlanded commit, or one that cannot be
+    read, is detached or is on another branch, keeps the whole team. The dissolve is the plain `rex-team dissolve`, which itself
+    refuses over unlanded commits or uncommitted files; the conductor NEVER passes --abandon (it would delete every member's
+    worktree and branch, including work this proof did not cover). A refusal backs the team off 30 minutes and alerts once for a
+    human. One dissolve per tick; any other failure backs off 30 minutes and three failures alert once."""
+    failed = state.setdefault('dissolve_fail', {})
+    recs = records()
+    teams = {rec['bean'] for rec in recs}
+    for gone in [b for b in failed if b not in teams]:
+        del failed[gone]
+    cache = []
+
+    def main_ids():
+        """Once per tick, only when some member has something above main, and cached in the state by origin/main sha: a tick with
+        unchanged main recomputes nothing (measured 2026-12-20: the 14 day `git log -p` is 338 MB and takes about 6 s)."""
+        if not cache:
+            sha = run(['git', 'rev-parse', 'origin/main']).stdout.strip()
+            saved = state.get('main_patch_ids') or {}
+            if sha and saved.get('sha') == sha:
+                cache.append(set(saved.get('ids') or []))
+            else:
+                ids = set(patch_ids(['log', '-p', '--no-merges', f'--since={fc.MAIN_PATCH_DAYS} days ago', 'origin/main'], REPO).values())
+                state['main_patch_ids'] = {'sha': sha, 'ids': sorted(ids)}
+                cache.append(ids)
+        return cache[0]
+    for rec in recs:
+        bean = rec['bean']
+        members = sorted(glob.glob(str(WORKTREES / f'{bean}-*')))
+        if not members or fc.dissolve_backed_off(state, bean, fc.now()):
+            continue
+        try:
+            verdicts = [member_verdict(wt, main_ids) for wt in members]
+        except (RuntimeError, subprocess.SubprocessError, OSError) as err:
+            log(f'dissolve-landed {bean}: a member is not readable ({type(err).__name__}: {str(err)[:160]}); not touched')
+            continue
+        if 'unlanded' in verdicts or 'landed' not in verdicts:
+            continue
+        argv = [str(HERE / 'rex-team'), 'dissolve', bean]
+        try:
+            done = run(argv, timeout=240, check=False)
+        except (subprocess.SubprocessError, OSError) as err:
+            line = f'dissolve-landed {bean}: dissolve did not finish ({type(err).__name__}); backing off 30 min'
+            log(line)
+            fc.note_dissolve_failure(state, bean, fc.now(), line)
+            return f'dissolve failed {bean}'
+        text = ' '.join((done.stderr or '').split() + (done.stdout or '').split())
+        if done.returncode != 0 and 'not dissolved' in text:
+            line = f'dissolve-landed {bean}: rex-team refused: {text[-300:]}'
+            log(line + '; not retried, backing off 30 min')
+            state.setdefault('dissolve_fail', {}).setdefault(bean, {'count': 0})['until'] = fc.now() + fc.DISSOLVE_BACKOFF_SECONDS
+            fc.enqueue_alert(state, f'dissolve-refused:{bean}', bean, 'dissolve_refused',
+                             f'{line} -- needs a human --abandon after checking every member')
+            return f'dissolve refused {bean}'
+        if done.returncode != 0:
+            line = f'dissolve-landed {bean}: dissolve exited {done.returncode}: {text[-200:]}; backing off 30 min'
+            log(line)
+            fc.note_dissolve_failure(state, bean, fc.now(), line)
+            return f'dissolve failed {bean}'
+        failed.pop(bean, None)
+        (state.get('registered') or {}).pop(bean, None)
+        log(f'dissolve-landed {bean}: every member is on main by patch-id or has nothing above it; team dissolved')
+        return f'dissolved {bean}'
+    return 'nothing to dissolve'
+
+
 # --- restamp (app4-6e6g) ----------------------------------------------------------------------------------------
 
 def reviewer_seat_states():
@@ -951,7 +1057,7 @@ def release(lines, state):
         run([str(HERE / 'fleet-box-release'), '--check'], timeout=300)
         body = (f'# Foreman conductor -> Sulu: release plan\\n\\nTarget sha: {main}. Production: {prod[:10]}. '
                 f'{len(undeployed)} commit(s) to ship, no unapplied migrations. fleet-box-release --check passed. '
-                f'The conductor releases in 20 minutes unless you mail a line containing stop, hold or wait.\\n')
+                f'The conductor releases in {fc.RELEASE_WAIT_SECONDS // 60} minutes unless you mail a line containing stop, hold or wait.\\n')
         macbook(f'printf "{body}" > /Users/andreirebrov/.herdr/lead-mail/to-sulu/{time.strftime("%Y%m%dT%H%MZ", time.gmtime())}-conductor-release-plan.md')
         state['plan'] = {'sha': main, 'at': fc.now()}
         log(f'release planned for {main[:10]} ({len(undeployed)} commits)')
@@ -1006,7 +1112,7 @@ def tick():
         ceiling_env = None
     fc.save_state(STATE, state)
     for name, step in (('keepfull', lambda: keepfull(lines, observations, state, ceiling_env)), ('land', lambda: land(lines, state)),
-                       ('restamp', lambda: restamp(lines, state)), ('release', lambda: release(lines, state))):
+                       ('dissolve_landed', lambda: dissolve_landed(lines, state)), ('restamp', lambda: restamp(lines, state)), ('release', lambda: release(lines, state))):
         try:
             results[name] = fc.run_step(state, name, step)
         except Exception as err:
