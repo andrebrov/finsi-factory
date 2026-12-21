@@ -13,7 +13,7 @@ echo $$ > "$LOCK"
 GUARD="$(dirname "$0")/main-guard.sh"; [ -x "$GUARD" ] || GUARD=/tmp/claude-501/overnight/main-guard.sh
 ALARM="$(dirname "$0")/lander-alarm.sh"; [ -x "$ALARM" ] || ALARM=/tmp/claude-501/overnight/lander-alarm.sh
 R=~/.local/share/fleet-reports; S=/tmp/claude-501/overnight/seen; mkdir -p $S
-BEANS="8328:app4-8328-coder-kilo-paid cax6:app4-cax6-coder-agent ng9a:app4-ng9a-coder-agent iood:app4-iood-coder-agent i36z:app4-i36z-coder-agent 56xq:app4-56xq-coder-agent ic5i:app4-ic5i-coder-agent"
+BEANS=""   # 2026-12-21: the 2026-12-16 list (8328 cax6 ng9a iood i36z 56xq ic5i) re-fired "BOTH APPROVE" for beans already landed; the conductor registers at both-approve now, so this loop is retired
 emit(){ k=$(printf '%s' "$1" | md5 -q); [ -e $S/$k ] || { touch $S/$k; echo "$1"; }; }
 while true; do
   [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] || exit 0   # a newer watcher took over
