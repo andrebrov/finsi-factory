@@ -20,6 +20,8 @@ while true; do
   git fetch -q origin main 2>/dev/null
   # a seat that sets core.worktree in the shared git config redirects EVERY worktree (2026-12-21 09:59Z)
   gcg=$(GUARD_FIX=1 "$(dirname "$0")/git-config-guard.sh" 2>/dev/null) || gcg=""; [ -z "$gcg" ] || emit "$gcg $(date -u +%Y%m%dT%H)"
+  # the landing host's free inodes: only a manual look noticed the fall to 297K on 2026-12-21 (zero at 06:08Z stopped the release)
+  lig=$("$(dirname "$0")/lander-inode-guard.sh" 2>&1) || lig="LANDER INODE GUARD CRASHED: $lig"; [ -z "$lig" ] || emit "$lig $(date -u +%Y%m%dT%H)"
   # a commit on main that the lander did not make skipped every gate (2026-12-20: bwvy, ~6 h lost); alarm the moment it appears
   cur=$(git rev-parse origin/main 2>/dev/null) || cur=""
   last=$(cat "$S/main.last" 2>/dev/null) || last=""
