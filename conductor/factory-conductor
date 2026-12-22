@@ -415,6 +415,11 @@ def keepfull(lines, observations=None, state=None, ceiling_env=None):
 
 # --- land -------------------------------------------------------------------------------------------------------
 
+def host_load():
+    """(load1, cpu count) of this host; a seam so tests do not depend on the machine they run on."""
+    return os.getloadavg()[0], os.cpu_count() or 0
+
+
 def lander_busy():
     """True while a registration (fleet-land.sh) runs on the lander: they must not overlap (shared scratch directory)."""
     out = ssh('ps -eo cmd').stdout
@@ -778,6 +783,11 @@ def land(lines, state):
                 handle_lost_launcher(state, launcher)
         running = bool(alive) or lander_busy()                 # fleet-land.sh of an earlier registration still runs on the lander
     started, adopted = None, set()    # adopted also holds beans the lander holds at another tip: neither is idle waiting
+    if candidates and not running:
+        load_ok, load_why = fc.registration_load_ok(*host_load())
+        if not load_ok:
+            log(f'registration waits: {load_why}')
+            candidates = []
     if candidates and not running:
         for cand in fc.order_registrations(candidates, fc.now()):
             bean, tip = cand['bean'], cand['tip']

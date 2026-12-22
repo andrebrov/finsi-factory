@@ -101,6 +101,17 @@ class Land(unittest.TestCase):
         self.assertEqual(fc.land_action('app4-aaaa', TIP, {}, ['opus'], True, True, False), 'dissolve')
 
 
+class RegistrationLoad(unittest.TestCase):
+    def test_registration_waits_for_a_load_the_gate_will_accept(self):
+        """2026-12-22: 62 of 65 registration starts failed, most at load 44-61 on 18 cpus (the gate refuses OVERLOAD above the cpu count)."""
+        ok, why = fc.registration_load_ok(44.5, 18)
+        self.assertFalse(ok)                                              # must fire
+        self.assertIn('44.5', why)
+        self.assertEqual(fc.registration_load_ok(17.9, 18), (True, ''))   # must stay quiet
+        self.assertEqual(fc.registration_load_ok(18.0, 18), (True, ''))   # at the line the gate accepts
+        self.assertEqual(fc.registration_load_ok(99.0, 0), (True, ''))    # cpu count unknown: never block on a guess
+
+
 class Release(unittest.TestCase):
     T = 1_000_000
 
@@ -702,6 +713,8 @@ class ConductorCase(unittest.TestCase):
         self.launch_raises = {}         # bean -> exception its launch raises
         m.records = lambda: [{'bean': b} for b in self.team_beans]
         m.lander_busy = lambda: False
+        self.load = (0.0, 18)           # (load1, cpus): a quiet host unless a test says otherwise
+        m.host_load = lambda: self.load
         m.running = lambda pattern: False
         m.background = lambda argv, name: self.calls.append(('background', argv))
         m.start_team = lambda bean, ceiling_env, state: self.calls.append(('background', ['rex-team', 'start', bean]))
@@ -1038,6 +1051,18 @@ class RegistrationWiring(ConductorCase):
         sample = self.kinds('sample')[-1]
         self.assertEqual((sample['busy'], sample['waiting']), (True, 1))       # the ready bean is a waiting candidate, not hidden
         self.assertEqual(len(self.kinds('ready')), 1)
+
+    def test_land_starts_no_registration_while_the_host_is_overloaded(self):
+        """2026-12-22: the gate refuses an overloaded run, so a start would only burn 10-15 minutes and add load."""
+        self.add_team(self.A)
+        self.age_receipt(self.A, 100)
+        self.seed({})
+        self.load = (44.5, 18)
+        self.step()
+        self.assertEqual(self.launched(), [])                 # must fire: nothing started
+        self.load = (9.0, 18)
+        self.step()
+        self.assertEqual(self.launched(), [self.A])           # must stay quiet: starts once the host is quiet
 
     def test_land_starts_the_oldest_ready_receipt_first_one_per_tick(self):
         for bean, ago in ((self.A, 100), (self.B, 300), (self.C, 200)):

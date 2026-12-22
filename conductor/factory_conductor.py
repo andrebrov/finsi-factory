@@ -16,7 +16,7 @@ import time
 import fleet_review_risk as frr  # same lib directory; the lander's own path rules, never copied
 
 MAX_TEAMS = 7
-DEFAULT_CODER = 'coder-pi-qwen'   # founder 2026-12-21: local model for coder (coder-kilo-free, the free router, is out of quota; coder-kilo-paid costs money)
+DEFAULT_CODER = 'coder-oc-qwen'   # founder 2026-12-21: local model for coder; 2026-12-22 founder: Qwen pairs with opencode, Inkling with pi (coder-kilo-free, the free router, is out of quota; coder-kilo-paid costs money)
 RELEASE_WAIT_SECONDS = 5 * 60   # founder 2026-12-21: the lead no longer mails stop/hold/wait per release, so a long wait is dead time
 RELEASE_MIN_GAP_SECONDS = 1 * 3600   # founder 2026-12-21: release within about an hour of a landing batch (was 2 h)
 PLAN_STALE_SECONDS = 6 * 3600
@@ -163,6 +163,15 @@ def land_action(bean, tip, receipts, needed, on_main, registered, lander_busy, s
     if registered or lander_busy or tip in spent:
         return None
     return 'register' if ready_to_land(receipts, tip, needed) else None
+
+
+def registration_load_ok(load1, cpus):
+    """True when the host can give the pre-push gate a verdict. The gate refuses 'OVERLOAD, not a test failure' above load1 == cpu count
+    and the attempt costs 10-15 minutes (62 of 65 registration starts failed on 2026-12-22, most at load 44-61 on 18 cpus), so a
+    registration is not started above that line. Returns (ok, why)."""
+    if cpus and load1 > cpus:
+        return False, f'host load {load1:.1f} is above {cpus} cpus: the pre-push gate would refuse an overloaded run'
+    return True, ''
 
 
 # --- detached registrations, one at a time, in receipt order (app4-6ybm) ---------------------------------------------
