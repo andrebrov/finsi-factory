@@ -262,8 +262,19 @@ def start_team(bean, ceiling_env, state):
 # --- keepfull ---------------------------------------------------------------------------------------------------
 
 def beans_json(filter_status):
-    out = run(['beans', 'query', '--json', '{ beans(filter: { status: ["%s"] }) { id title priority tags body } }' % filter_status], timeout=90)
+    out = run(['beans', 'query', '--json', '{ beans(filter: { status: ["%s"] }) { id title priority tags body blockedByIds } }' % filter_status], timeout=90)
     return json.loads(out.stdout)['beans']
+
+
+def open_blocker_of(bean, lines):
+    """True when a queued bean has an unfinished blocker NOW. The refill filters blocked beans, but keepfull-queue.txt keeps what an earlier
+    refill wrote (x2p3, 4k52, z7vf stayed queued after they were blocked, 2026-12-22), so the start step asks again."""
+    done = {b['id'] for b in beans_json('completed')}
+    landed = landed_ids(lines)
+    for b in beans_json('todo'):
+        if b['id'] == bean:
+            return fc.has_open_blocker(b, done, landed)
+    return False
 
 
 def main_log():
@@ -274,7 +285,9 @@ def landed_ids(lines):
     ids = set()
     for line in lines:
         subject = line.split(' ', 2)[2] if line.count(' ') >= 2 else ''
-        if subject.startswith('chore(batch)'):
+        # Explicit work-in-progress and bean-definition publications do not
+        # certify implementation. Completed bean records remain independent evidence.
+        if subject.startswith(('chore(batch)', 'chore(beans)', 'wip(', 'wip:', 'beans(', 'beans:')):
             continue
         ids.update(fc.BEAN_RE.findall(subject))
     return ids
@@ -312,10 +325,7 @@ def refill_queue(lines, index=None):
     taken = {r['bean'] for r in records()}
 
     def blocked(bean):
-        found = re.search(r'Status: BLOCKED by ([^\n]*)', bean.get('body') or '')
-        if not found:
-            return False
-        return any(b not in done and b not in landed for b in fc.BEAN_RE.findall(found.group(1)))
+        return fc.has_open_blocker(bean, done, landed)
     picked = fc.refill_candidates(todo, taken, landed | done, blocked)
     if index is None:
         return picked
@@ -383,6 +393,8 @@ def keepfull(lines, observations=None, state=None, ceiling_env=None):
                 break
             main_status = main_bean_status(index, bean)
             ok, why = fc.start_gate(main_status, local_bean_status(bean), bean in teams)
+            if ok and bean not in teams and open_blocker_of(bean, lines):
+                ok, why = False, 'blocked by an unfinished bean'
             if ok:
                 if main_status is None:
                     local_copy_note = f'{bean}: {why}; starting from the local copy'
@@ -1036,8 +1048,28 @@ def macbook(command):
 
 
 def stop_mails(since):
-    out = macbook(f'cd /Users/andreirebrov/.herdr/lead-mail/to-foreman && for f in $(find . -name "*sulu*" -newermt @{since}); do cat $f; done')
-    return [out] if out.strip() else []
+    out = macbook(f'cd /Users/andreirebrov/.herdr/lead-mail/to-foreman && for f in $(find . \\( -name "*sulu*" -o -name "*herdr-lead*" \\) -newermt @{since}); do cat $f; done')
+    replies = [out] if out.strip() else []
+    inbox = HOME / '.rex/landroval-inbox'
+    for path in sorted(inbox.glob('*herdr-lead*.md')):
+        if path.is_file() and path.stat().st_mtime >= since:
+            replies.append(path.read_text())
+    return replies
+
+
+def write_release_notice(main, prod, count):
+    """The current lead monitors the foreman's local outbox directly."""
+    outbox = HOME / '.rex/landroval-outbox'
+    outbox.mkdir(parents=True, exist_ok=True)
+    name = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-foreman-to-herdr-lead-release-plan-{main[:10]}.md'
+    path = outbox / name
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(f'# Foreman conductor -> herdr-lead: release plan\n\n'
+                         f'Target sha: {main}. Production: {prod[:10]}. {count} commit(s) to ship, '
+                         f'no unapplied migrations. fleet-box-release --check passed. '
+                         f'The conductor releases in {fc.RELEASE_WAIT_SECONDS // 60} minutes unless you reply '
+                         'stop, hold or wait via the foreman inbox or lead-mail to-foreman channel.\n')
+    temporary.replace(path)
 
 
 def release(lines, state):
@@ -1065,10 +1097,7 @@ def release(lines, state):
     action = fc.release_action(fc.now(), prod, main, undeployed, pending, state, mails)
     if action == 'plan':
         run([str(HERE / 'fleet-box-release'), '--check'], timeout=300)
-        body = (f'# Foreman conductor -> Sulu: release plan\\n\\nTarget sha: {main}. Production: {prod[:10]}. '
-                f'{len(undeployed)} commit(s) to ship, no unapplied migrations. fleet-box-release --check passed. '
-                f'The conductor releases in {fc.RELEASE_WAIT_SECONDS // 60} minutes unless you mail a line containing stop, hold or wait.\\n')
-        macbook(f'printf "{body}" > /Users/andreirebrov/.herdr/lead-mail/to-sulu/{time.strftime("%Y%m%dT%H%MZ", time.gmtime())}-conductor-release-plan.md')
+        write_release_notice(main, prod, len(undeployed))
         state['plan'] = {'sha': main, 'at': fc.now()}
         log(f'release planned for {main[:10]} ({len(undeployed)} commits)')
     elif action == 'release':

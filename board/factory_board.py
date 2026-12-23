@@ -172,10 +172,13 @@ def team_stage(directory):
     d = Path(directory)
     if not d.is_dir():
         return 'starting'
-    if (d / 'needs-you.md').exists():
+    request = d / 'needs-you.md'
+    decision = d / 'decisions.md'
+    if request.exists() and (not decision.exists() or request.stat().st_mtime > decision.stat().st_mtime):
         return 'needs you'
-    if (d / 'ready.md').exists():
-        return 'ready'
+    ready = d / 'ready.md'
+    if ready.exists():
+        return 'coding' if 'ADMISSION_RESULT_PLACEHOLDER' in ready.read_text(errors='replace') else 'ready'
     stage3 = d / 'stage3.done'
     if stage3.exists():
         # a fix prompt newer than the last "done" means the coder is working again
@@ -413,8 +416,22 @@ def collect(repo, cap=12, cost_path=None, now=None):
         try:
             snap['teams'] = read_team_records(state_dir)
             team_home = Path(os.environ.get('REX_TEAM_HOME') or Path.home() / '.rex-fleet/teams')
+            try:
+                conductor = json.loads((team_home.parent / 'conductor-state.json').read_text())
+            except (OSError, ValueError):
+                conductor = {}
             for bean_id, record in snap['teams'].items():
                 record['stage'] = refine_stage(team_stage(team_home / bean_id), bean_id, record['members'], seats)
+                if record['stage'] == 'ready':
+                    coder = next((member for member in record['members'] if '-coder-' in member), None)
+                    if coder:
+                        try:
+                            tip = _run(['git', '-C', str(worktrees / coder), 'rev-parse', 'HEAD'], timeout=3).strip()
+                        except (OSError, RuntimeError, subprocess.SubprocessError):
+                            continue
+                        record['tip'] = tip
+                        record['registering'] = conductor.get('registering', {}).get(bean_id, {}).get('tip') == tip
+                        record['admission_seen'] = conductor.get('ready_logged', {}).get(bean_id) == tip
             for bean_id, legacy in read_teams(state_dir).items():
                 snap['teams'].setdefault(bean_id, {'session': None, 'parked': False, 'members': legacy})
         except OSError:
@@ -485,7 +502,11 @@ def main(argv=None):
         _run(['git', '-C', args.repo, 'fetch', '-q', 'origin', 'main'], timeout=40)
         main = _run(['git', '-C', args.repo, 'rev-parse', '--short', 'origin/main'], timeout=10).strip()
         prod = production_sha()
-        factory_board_data.write_site(snap, args.site, team_home, main=main, landed=mark_deployed(args.repo, landed_on_main(args.repo), prod), prod=prod[:10])
+        try:
+            box = factory_board_data.box_state(queue_only=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            box = {'ok': False, 'error': str(error)}
+        factory_board_data.write_site(snap, args.site, team_home, main=main, landed=mark_deployed(args.repo, landed_on_main(args.repo), prod), prod=prod[:10], box=box)
         print(args.site)
         return 0
     if args.json:

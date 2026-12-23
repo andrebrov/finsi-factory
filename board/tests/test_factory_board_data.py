@@ -47,6 +47,7 @@ class Lanes(unittest.TestCase):
     def build(self, teams, **over):
         records = {t.record['bean']: t.record for t in teams}
         stages = {t.record['bean']: fd.stage_of(t.dir) for t in teams}
+        over.setdefault('box', {'ok': True, 'ready': {}, 'svc': 'inactive', 'status': []})
         return fd.build_board(self.beans, records, {b: self.root / b for b in records}, stages, seats=[], main='abc1234',
                               now=1000.0, **over)
 
@@ -84,11 +85,50 @@ class Lanes(unittest.TestCase):
                            'review-code-opus.md': 'VERDICT: APPROVE'})
         self.assertEqual(self.build([t])['review'][0]['verdict'], 'APPROVE')
 
-    def test_a_ready_team_is_ready_to_land(self):
+    def test_local_ready_marker_is_not_a_lander_registration(self):
         t = Team(self.root, 'app4-dddd', ['ready.md'], parked=True)
         board = self.build([t])
+        self.assertEqual(board['ready'], [])
+        self.assertEqual([c['id'] for c in board['local_ready']], ['app4-dddd'])
+
+    def test_founder_hold_takes_precedence_over_local_ready(self):
+        t = Team(self.root, 'app4-dddd', ['ready.md'], parked=True)
+        (t.dir / 'FOUNDER-PENDING-lander-gate.md').write_text('Await lead resolution')
+        board = self.build([t])
+        self.assertEqual(board['local_ready'], [])
+        self.assertEqual(board['local_waiting'][0]['why'], 'Await lead resolution')
+
+    def test_local_ready_distinguishes_running_registration_and_stale_marker(self):
+        stale = Team(self.root, 'app4-dddd', ['ready.md'], parked=True)
+        stale.record['tip'] = 'a' * 40
+        running = Team(self.root, 'app4-eeee', ['ready.md'], parked=True)
+        running.record.update(tip='b' * 40, registering=True)
+        board = self.build([stale, running])
+        self.assertIn('differs from READY marker', board['local_ready'][0]['why'])
+        self.assertIn('Native registration running', board['local_ready'][1]['why'])
+
+    def test_actual_remote_registrations_override_local_markers_and_include_other_fleets(self):
+        t = Team(self.root, 'app4-dddd', ['ready.md'], parked=True)
+        box = {'ok': True, 'svc': 'activating', 'status': ['GATING:', '  app4-dddd--record'], 'ready': {
+            'app4-dddd--record': {'bean': 'app4-dddd', 'tip': '123456789abc', 'fleet': 'rex'},
+            'app4-cccc--record': {'bean': 'app4-cccc', 'tip': 'abcdef012345', 'fleet': 'herdr', 'held_tip': 'abcdef012345', 'held_reason': 'native failure'}}}
+        board = self.build([t], box=box)
+        self.assertEqual([(c['id'], c['tip'], c['gating']) for c in board['ready']], [('app4-dddd', '123456789', True)])
+        self.assertEqual([(c['id'], c['tip'], c['why']) for c in board['held']], [('app4-cccc', 'abcdef012', 'native failure')])
+        self.assertEqual(board['local_ready'], [])
+
+    def test_old_hold_does_not_hold_a_new_registered_tip(self):
+        box = {'ok': True, 'ready': {'app4-dddd--record': {'tip': 'abcdef012345', 'held_tip': 'old-tip', 'held_reason': 'old failure'}}}
+        board = self.build([], box=box)
         self.assertEqual([c['id'] for c in board['ready']], ['app4-dddd'])
-        self.assertFalse(board['ready'][0]['gating'])
+        self.assertEqual(board['held'], [])
+
+    def test_unavailable_lander_preserves_local_pending_work(self):
+        board = self.build([Team(self.root, 'app4-dddd', ['ready.md'], parked=True)], box=None)
+        self.assertFalse(board['box_ok'])
+        self.assertTrue(board['stale'])
+        self.assertEqual(board['sources']['lander']['status'], 'unavailable')
+        self.assertEqual([c['id'] for c in board['local_ready']], ['app4-dddd'])
 
     def test_a_ready_team_whose_commit_is_on_main_is_landed_not_ready(self):
         t = Team(self.root, 'app4-dddd', ['ready.md'], parked=True)
@@ -110,9 +150,10 @@ class Lanes(unittest.TestCase):
     def test_a_team_that_needs_the_founder_is_held_with_its_reason(self):
         t = Team(self.root, 'app4-eeee', needs='# app4-eeee needs the founder: sink threading touches 45 files\n\nmore')
         board = self.build([t])
-        self.assertEqual(board['held'][0]['id'], 'app4-eeee')
-        self.assertIn('sink threading touches 45 files', board['held'][0]['why'])
-        self.assertNotIn('# ', board['held'][0]['why'])
+        self.assertEqual(board['held'], [])
+        self.assertEqual(board['local_waiting'][0]['id'], 'app4-eeee')
+        self.assertIn('sink threading touches 45 files', board['local_waiting'][0]['why'])
+        self.assertNotIn('# ', board['local_waiting'][0]['why'])
 
     def test_a_bean_with_a_team_is_not_also_in_the_backlog(self):
         board = self.build([Team(self.root, 'app4-aaaa', ['requirements.md'])])
@@ -150,15 +191,14 @@ class Lanes(unittest.TestCase):
         board = self.build([Team(self.root, 'app4-aaaa', ['requirements.md']),
                             Team(self.root, 'app4-cccc', ['stage3.done']), Team(self.root, 'app4-dddd', ['ready.md'], parked=True),
                             Team(self.root, 'app4-eeee', needs='# needs')])
-        for lane in ('building', 'review', 'ready', 'held'):
+        for lane in ('building', 'review', 'local_ready', 'local_waiting'):
             card = board[lane][0]
             for key in ('id', 'title', 'priority', 'fleet', 'seat'):
                 self.assertIn(key, card, f'{lane} card lacks {key}')
         for key in ('reviewer', 'verdict', 'at', 'state', 'tip', 'reviewed', 'check_age_seconds'):
             self.assertIn(key, board['review'][0])
-        for key in ('tip', 'gating', 'priority_mark'):
-            self.assertIn(key, board['ready'][0])
-        self.assertIn('why', board['held'][0])
+        self.assertIn('why', board['local_ready'][0])
+        self.assertIn('why', board['local_waiting'][0])
 
     def test_an_unreadable_beans_source_is_reported_not_zeroed(self):
         records = {}

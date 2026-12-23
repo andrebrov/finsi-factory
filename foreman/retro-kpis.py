@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Aggregate conductor samples and paired registration attempts for a bounded retro.
+
+Seat counts are a conductor-reported proxy, not proof of task activity or eligibility.
+A sample covers at most five minutes; gaps and missing eligibility remain explicit.
+"""
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+
+SAMPLE = re.compile(r'keepfull: started nothing: (\w+) .*?\bworking=(\d+)\b')
+START = re.compile(r'(app4-\w+): registration of \w+ started detached .*?attempt (\w+)\)')
+FAILED = re.compile(r'(app4-\w+) (?:registration failed[^:]*|refused by factory-land) rc=(\d+)')
+REGISTERED = re.compile(r'(app4-\w+) registered at \w+')
+MAX_SAMPLE_SECONDS = 300
+
+
+def parse_time(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+
+
+def overlap(first, last, start, end):
+    return max(0, min(last, end) - max(first, start))
+
+
+def measure(lines, start, end, capacity):
+    if end <= start or capacity <= 0:
+        raise ValueError('A positive window and working capacity are required')
+    samples = []
+    pending = {}
+    outcomes = Counter()
+    failure_seconds_by_outcome = Counter()
+    starts = incoming = unmatched = failed_seconds = registered_seconds = 0
+    for line in lines:
+        stamp, _, message = line.partition(' ')
+        try:
+            at = parse_time(stamp)
+        except ValueError:
+            continue
+        if at >= end:
+            continue
+        sample = SAMPLE.search(message)
+        if sample:
+            reason, working = sample.groups()
+            queued = re.search(r'\bqueued=(\d+)\b', message)
+            samples.append((at, reason, int(working), int(queued[1]) if queued else 0))
+        launch = START.search(message)
+        if launch:
+            bean, attempt = launch.groups()
+            if bean in pending and start <= at:
+                unmatched += 1
+            pending[bean] = (at, attempt)
+            starts += int(at >= start)
+            continue
+        failure = FAILED.search(message)
+        success = REGISTERED.search(message)
+        if not (failure or success):
+            continue
+        bean = (failure or success)[1]
+        previous = pending.pop(bean, None)
+        if at < start:
+            continue
+        outcome = ('failed:' + failure[2]) if failure else 'registered'
+        outcomes[outcome] += 1
+        if previous is None:
+            unmatched += 1
+            continue
+        began, _ = previous
+        incoming += int(began < start)
+        elapsed = overlap(began, at, start, end)
+        if failure:
+            failed_seconds += elapsed
+            failure_seconds_by_outcome[outcome] += elapsed
+        else:
+            registered_seconds += elapsed
+
+    covered = unused = unknown_eligibility = zero_with_queue = 0
+    samples.sort()
+    for index, (at, reason, working, queued) in enumerate(samples):
+        following = samples[index + 1][0] if index + 1 < len(samples) else end
+        seconds = overlap(at, min(following, at + MAX_SAMPLE_SECONDS), start, end)
+        covered += seconds
+        idle_slots = max(0, capacity - working)
+        unused += idle_slots * seconds
+        if queued == 0 or reason == 'no_startable_bean':
+            unknown_eligibility += idle_slots * seconds
+        elif working == 0:
+            zero_with_queue += seconds
+    active_seconds = sum(overlap(at, end, start, end) for at, _ in pending.values())
+    minutes = lambda seconds: round(seconds / 60, 2)
+    return {
+        'window_minutes': minutes(end - start),
+        'sampled_minutes': minutes(covered),
+        'unknown_minutes': minutes(end - start - covered),
+        'sample_count': sum(start <= at < end for at, *_ in samples),
+        'working_capacity': capacity,
+        'unused_slot_minutes_proxy': minutes(unused),
+        'unused_slot_minutes_eligibility_unknown': minutes(unknown_eligibility),
+        'zero_work_with_queue_minutes_proxy': minutes(zero_with_queue),
+        'registrations_started': starts,
+        'registration_outcomes': dict(outcomes),
+        'incoming_attempts_completed': incoming,
+        'registration_attempts_open': len(pending),
+        'registration_unmatched_events': unmatched,
+        'registration_failed_minutes': minutes(failed_seconds),
+        'registration_failed_minutes_by_outcome': {
+            outcome: minutes(seconds) for outcome, seconds in failure_seconds_by_outcome.items()
+        },
+        'registration_registered_minutes': minutes(registered_seconds),
+        'registration_active_minutes': minutes(active_seconds),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--log', type=Path, default=Path.home() / '.rex-fleet/conductor.log')
+    parser.add_argument('--start', required=True, help='UTC ISO timestamp')
+    parser.add_argument('--end', default=datetime.now(timezone.utc).isoformat(), help='UTC ISO timestamp')
+    parser.add_argument('--capacity', required=True, type=int, help='Approved working-team cap')
+    args = parser.parse_args()
+    print(json.dumps(measure(args.log.read_text().splitlines(), parse_time(args.start), parse_time(args.end), args.capacity), indent=2))
+
+
+if __name__ == '__main__':
+    main()

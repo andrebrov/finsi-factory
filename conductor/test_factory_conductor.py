@@ -112,6 +112,29 @@ class RegistrationLoad(unittest.TestCase):
         self.assertEqual(fc.registration_load_ok(99.0, 0), (True, ''))    # cpu count unknown: never block on a guess
 
 
+class OpenBlocker(unittest.TestCase):
+    def test_a_blocked_by_field_blocks_until_every_blocker_is_done(self):
+        """2026-12-22: the refill started x2p3, 4k52 and mpqd again and again: it read only the text, never the blocked_by field."""
+        bean = {'id': 'app4-aaaa', 'body': 'plain text', 'blocked_by': ['app4-bbbb', 'app4-cccc']}
+        self.assertTrue(fc.has_open_blocker(bean, {'app4-bbbb'}, set()))                       # must fire: one blocker still open
+        self.assertFalse(fc.has_open_blocker(bean, {'app4-bbbb'}, {'app4-cccc'}))              # must stay quiet: done and landed
+        self.assertFalse(fc.has_open_blocker({'id': 'x', 'body': ''}, set(), set()))           # no blockers at all
+        self.assertTrue(fc.has_open_blocker({'id': 'x', 'body': '', 'blockedByIds': ['app4-eeee']}, set(), set()))   # the name `beans query` returns
+        self.assertTrue(fc.has_open_blocker({'id': 'x', 'body': 'Status: BLOCKED by app4-dddd'}, set(), set()))   # the old text form still works
+
+
+class RegistrationFairness(unittest.TestCase):
+    def test_a_bean_that_keeps_failing_does_not_take_every_turn(self):
+        """2026-12-22: p5kr was tried first on every tick for 3 h (oldest receipt, backoff expired) while ufgp and 8ztr never got a turn."""
+        now = 10_000
+        c = [{'bean': 'app4-p5kr', 'tip': 'a', 'ready_at': 100, 'retry_at': 9_000},      # failed most recently, backoff over
+             {'bean': 'app4-ufgp', 'tip': 'b', 'ready_at': 300, 'retry_at': 2_000},      # failed long ago
+             {'bean': 'app4-ha0e', 'tip': 'c', 'ready_at': 500}]                          # never failed
+        self.assertEqual([x['bean'] for x in fc.order_registrations(c, now)], ['app4-ha0e', 'app4-ufgp', 'app4-p5kr'])
+        # must stay quiet: with no failures the oldest receipt still goes first
+        self.assertEqual([x['bean'] for x in fc.order_registrations([{'bean': 'app4-b', 'tip': 'x', 'ready_at': 2}, {'bean': 'app4-a', 'tip': 'y', 'ready_at': 1}], now)], ['app4-a', 'app4-b'])
+
+
 class Release(unittest.TestCase):
     T = 1_000_000
 
@@ -132,6 +155,12 @@ class Release(unittest.TestCase):
 
     def test_a_fresh_plan_waits(self):
         self.assertEqual(self.act(state={'plan': {'sha': 'm', 'at': self.T - 60}}), 'wait')
+
+    def test_a_forwarded_plan_waits_five_minutes_from_current_lead_notice(self):
+        state = {'plan': {'sha': 'm', 'at': self.T - fc.RELEASE_WAIT_SECONDS - 1,
+                          'notice_at': self.T - 60}}
+        self.assertEqual(self.act(state=state), 'wait')
+        self.assertEqual(self.act(state=state, stop_mails=['please hold']), 'hold:the lead asked to wait')
 
     def test_a_plan_past_the_wait_with_no_stop_releases(self):
         self.assertEqual(self.act(state={'plan': {'sha': 'm', 'at': self.T - fc.RELEASE_WAIT_SECONDS - 1}}), 'release')
@@ -615,7 +644,8 @@ class PickRegistration(unittest.TestCase):
         old_failed = self.cand('app4-aaaa', 100, retry_at=1000)
         newer = self.cand('app4-bbbb', 500)
         self.assertEqual([c['bean'] for c in fc.order_registrations([old_failed, newer], now=500)], ['app4-bbbb', 'app4-aaaa'])
-        self.assertEqual([c['bean'] for c in fc.order_registrations([old_failed, newer], now=1000)], ['app4-aaaa', 'app4-bbbb'])
+        # 2026-12-22: after its backoff ends a failed bean no longer jumps back ahead of a bean that never failed (it starved the others for 3 h)
+        self.assertEqual([c['bean'] for c in fc.order_registrations([old_failed, newer], now=1000)], ['app4-bbbb', 'app4-aaaa'])
         self.assertEqual(fc.pick_registration([old_failed], now=500), ('app4-aaaa', T1))     # alone, it is still retried
 
     def test_order_registrations_is_the_whole_iteration_order(self):
@@ -820,6 +850,31 @@ class ConductorCase(unittest.TestCase):
 
     def seed(self, registered, spent=None):
         self.m.fc.save_state(self.m.STATE, {'registered': registered, 'spent': spent or {}})
+
+
+class ReleaseLeadWiring(ConductorCase):
+    def test_current_lead_stop_mail_is_read_alongside_legacy_channel(self):
+        self.m.HOME = Path(self.tmp.name)
+        inbox = self.m.HOME / '.rex/landroval-inbox'
+        inbox.mkdir(parents=True)
+        current = inbox / '20261223-herdr-lead-to-foreman.md'
+        current.write_text('please hold the release')
+        old = inbox / '20261222-herdr-lead-to-foreman.md'
+        old.write_text('stale stop')
+        os.utime(old, (1, 1))
+        commands = []
+        self.m.macbook = lambda command: commands.append(command) or 'legacy lead reply'
+        self.assertEqual(self.m.stop_mails(2), ['legacy lead reply', 'please hold the release'])
+        self.assertIn('*herdr-lead*', commands[0])
+        self.assertIn('*sulu*', commands[0])
+
+    def test_release_plan_goes_to_current_lead_outbox(self):
+        self.m.HOME = Path(self.tmp.name)
+        self.m.write_release_notice(TIP, OLD, 7)
+        notices = list((self.m.HOME / '.rex/landroval-outbox').glob('*herdr-lead*release-plan*'))
+        self.assertEqual(len(notices), 1)
+        self.assertIn(TIP, notices[0].read_text())
+        self.assertIn('5 minutes', notices[0].read_text())
 
 
 class LandWiring(ConductorCase):
@@ -2090,6 +2145,37 @@ class StartGateWiring(ConductorCase):
         self.assertEqual(self.started(), ['app4-bbbb'])
         self.assertNotIn('app4-aaaa', self.m.QUEUE.read_text())
         self.assertIn('skipping app4-aaaa: completed on origin/main', self.m.LOG.read_text())
+
+    def test_a_queued_bean_with_an_open_blocker_is_skipped_and_dropped_from_the_queue(self):
+        """2026-12-22: x2p3, 4k52 and z7vf sat in keepfull-queue.txt from an earlier refill and were started although blocked."""
+        self.write_local('app4-aaaa', 'todo')
+        self.write_local('app4-bbbb', 'todo')
+        self.main_files = {'app4-aaaa': '---\nstatus: todo\n---\n', 'app4-bbbb': '---\nstatus: todo\n---\n'}
+        self.beans = [{'id': 'app4-aaaa', 'title': 'a', 'status': 'todo', 'body': '', 'blockedByIds': ['app4-zzzz']},
+                      {'id': 'app4-bbbb', 'title': 'b', 'status': 'todo', 'body': ''},
+                      {'id': 'app4-zzzz', 'title': 'z', 'status': 'in-progress', 'body': ''}]
+        self.start(['app4-aaaa', 'app4-bbbb'])
+        self.assertEqual(self.started(), ['app4-bbbb'])              # must fire: the blocked bean did not start
+        self.assertNotIn('app4-aaaa', self.m.QUEUE.read_text())
+        self.assertIn('skipping app4-aaaa: blocked by an unfinished bean', self.m.LOG.read_text())
+
+    def test_wip_and_bean_definition_commits_do_not_satisfy_blockers(self):
+        self.write_local('app4-aaaa', 'todo')
+        self.write_local('app4-bbbb', 'todo')
+        self.main_files = {'app4-aaaa': '---\nstatus: todo\n---\n', 'app4-bbbb': '---\nstatus: todo\n---\n'}
+        self.beans = [
+            {'id': 'app4-aaaa', 'title': 'Warehouse dependent', 'status': 'todo', 'blockedByIds': ['app4-9r3f', 'app4-843q']},
+            {'id': 'app4-bbbb', 'title': 'Warehouse ready', 'status': 'todo'},
+        ]
+        lines = [
+            'a' * 40 + ' 1 wip(app4-9r3f): shared metric query module (parked, not in review)',
+            'b' * 40 + ' 2 beans(app4-843q): MCS history store definition',
+            'c' * 40 + ' 3 feat(app4-bgcw): freeze the catalog',
+        ]
+        self.assertEqual(self.m.landed_ids(lines), {'app4-bgcw'})
+        self.m.QUEUE.write_text('app4-aaaa\napp4-bbbb\n')
+        self.m.keepfull(lines)
+        self.assertEqual(self.started(), ['app4-bbbb'])
 
     def test_todo_on_both_is_started(self):
         self.write_local('app4-aaaa', 'todo')

@@ -46,6 +46,16 @@ def next_to_start(live, queue, has_team, max_teams=MAX_TEAMS):
     return None
 
 
+def has_open_blocker(bean, done, landed):
+    """True when the bean is blocked: a 'Status: BLOCKED by <ids>' line in its text (the old convention) OR any id in its real
+    `blocked_by` field that is neither completed nor landed. 2026-12-22: the conductor read only the text, so x2p3, 4k52 and mpqd
+    (blocked in the field or in other words) were started again and again by the refill."""
+    found = re.search(r'Status: BLOCKED by ([^\n]*)', bean.get('body') or '')
+    ids = list(BEAN_RE.findall(found.group(1))) if found else []
+    ids += [i for i in (bean.get('blockedByIds') or bean.get('blocked_by') or []) if isinstance(i, str)]   # `beans query` names the direct field blockedByIds
+    return any(i not in done and i not in landed for i in ids)
+
+
 def refill_candidates(beans, taken, landed, blocked_by_open):
     """Unstarted BigQuery-related todo beans, high priority first, never a founder-owned or blocked one."""
     order = {'critical': 0, 'high': 1, 'normal': 2, 'low': 3}
@@ -185,7 +195,9 @@ def order_registrations(candidates, now=0):
     """The ready beans in the order they are tried. Each candidate is {'bean', 'tip', 'ready_at'} (epoch seconds of the
     newest receipt that counts), optionally 'retry_at'. Beans in a retry backoff come after every other bean; then the
     oldest receipt first, ties by bean id. A bean that is not ready is never a candidate, so it cannot hold up the rest."""
-    return sorted(candidates, key=lambda c: (c.get('retry_at', 0) > now, c['ready_at'], c['bean']))
+    # then the bean whose last failure is OLDEST (retry_at is that failure's backoff end; never failed = 0), so one bean that keeps
+    # failing (p5kr, 2026-12-22: every attempt for 3 h) cannot take every turn once its short backoff has expired
+    return sorted(candidates, key=lambda c: (c.get('retry_at', 0) > now, c.get('retry_at', 0), c['ready_at'], c['bean']))
 
 
 def pick_registration(candidates, now=0):
@@ -424,7 +436,7 @@ def release_action(now, prod, main, undeployed, pending_migrations, state, stop_
         return 'plan'
     if any(STOP_RE.search(text or '') for text in stop_mails):
         return 'hold:the lead asked to wait'
-    if now - plan['at'] < RELEASE_WAIT_SECONDS:
+    if now - plan.get('notice_at', plan['at']) < RELEASE_WAIT_SECONDS:
         return 'wait'
     return 'release'
 
