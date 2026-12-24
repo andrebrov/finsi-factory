@@ -12,9 +12,10 @@ from pathlib import Path
 import re
 
 SAMPLE = re.compile(r'keepfull: started nothing: (\w+) .*?\bworking=(\d+)\b')
-START = re.compile(r'(app4-\w+): registration of \w+ started detached .*?attempt (\w+)\)')
+START = re.compile(r'(app4-\w+): registration of (\w+) started detached .*?attempt (\w+)\)')
 FAILED = re.compile(r'(app4-\w+) (?:registration failed[^:]*|refused by factory-land) rc=(\d+)')
 REGISTERED = re.compile(r'(app4-\w+) registered at \w+')
+TEST_TIMEOUT = re.compile(r'\^ this test timed out after \d+ms\.')
 MAX_SAMPLE_SECONDS = 300
 
 
@@ -26,13 +27,45 @@ def overlap(first, last, start, end):
     return max(0, min(last, end) - max(first, start))
 
 
-def measure(lines, start, end, capacity):
+def failure_evidence(lines):
+    """Classify recorded failure signatures without inferring candidate blame."""
+    signatures = set()
+    failing_case = ''
+    for line in lines:
+        if '(fail) ' in line:
+            failing_case = line.partition('(fail) ')[2]
+            if failing_case.startswith('migration 810') and 'the template and migrated table agree' in failing_case:
+                signatures.add('migration_810_parity')
+            if failing_case.startswith('FORGE frozen evidence'):
+                signatures.add('frozen_evidence_assertion')
+        elif '(pass) ' in line:
+            failing_case = ''
+        elif TEST_TIMEOUT.search(line):
+            kind = 'migration_1071_timeout' if failing_case.startswith('migration 1071') else 'test_timeout'
+            signatures.add(kind)
+    if len(signatures) > 1:
+        return 'multiple_signatures'
+    return next(iter(signatures), 'unclassified')
+
+
+def attempt_evidence(directory, bean, tip, attempt):
+    try:
+        path = directory / f'{bean}-{tip}-{attempt}.log'
+        with path.open(errors='replace') as lines:
+            return failure_evidence(lines)
+    except OSError:
+        return 'attempt_log_unavailable'
+
+
+def measure(lines, start, end, capacity, attempt_logs=None):
     if end <= start or capacity <= 0:
         raise ValueError('A positive window and working capacity are required')
     samples = []
     pending = {}
     outcomes = Counter()
     failure_seconds_by_outcome = Counter()
+    failures_by_evidence = Counter()
+    failure_seconds_by_evidence = Counter()
     starts = incoming = unmatched = failed_seconds = registered_seconds = 0
     for line in lines:
         stamp, _, message = line.partition(' ')
@@ -49,10 +82,10 @@ def measure(lines, start, end, capacity):
             samples.append((at, reason, int(working), int(queued[1]) if queued else 0))
         launch = START.search(message)
         if launch:
-            bean, attempt = launch.groups()
+            bean, tip, attempt = launch.groups()
             if bean in pending and start <= at:
                 unmatched += 1
-            pending[bean] = (at, attempt)
+            pending[bean] = (at, tip, attempt)
             starts += int(at >= start)
             continue
         failure = FAILED.search(message)
@@ -68,12 +101,16 @@ def measure(lines, start, end, capacity):
         if previous is None:
             unmatched += 1
             continue
-        began, _ = previous
+        began, tip, attempt = previous
         incoming += int(began < start)
         elapsed = overlap(began, at, start, end)
         if failure:
             failed_seconds += elapsed
             failure_seconds_by_outcome[outcome] += elapsed
+            if attempt_logs is not None:
+                evidence = attempt_evidence(attempt_logs, bean, tip, attempt)
+                failures_by_evidence[evidence] += 1
+                failure_seconds_by_evidence[evidence] += elapsed
         else:
             registered_seconds += elapsed
 
@@ -89,9 +126,9 @@ def measure(lines, start, end, capacity):
             unknown_eligibility += idle_slots * seconds
         elif working == 0:
             zero_with_queue += seconds
-    active_seconds = sum(overlap(at, end, start, end) for at, _ in pending.values())
+    active_seconds = sum(overlap(at, end, start, end) for at, *_ in pending.values())
     minutes = lambda seconds: round(seconds / 60, 2)
-    return {
+    report = {
         'window_minutes': minutes(end - start),
         'sampled_minutes': minutes(covered),
         'unknown_minutes': minutes(end - start - covered),
@@ -112,16 +149,25 @@ def measure(lines, start, end, capacity):
         'registration_registered_minutes': minutes(registered_seconds),
         'registration_active_minutes': minutes(active_seconds),
     }
+    if attempt_logs is not None:
+        report['registration_failed_attempts_by_evidence'] = dict(failures_by_evidence)
+        report['registration_failed_minutes_by_evidence'] = {
+            evidence: minutes(seconds) for evidence, seconds in failure_seconds_by_evidence.items()
+        }
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--log', type=Path, default=Path.home() / '.rex-fleet/conductor.log')
+    parser.add_argument('--attempt-logs', type=Path, help='Native attempt log directory for optional evidence breakdown')
     parser.add_argument('--start', required=True, help='UTC ISO timestamp')
     parser.add_argument('--end', default=datetime.now(timezone.utc).isoformat(), help='UTC ISO timestamp')
     parser.add_argument('--capacity', required=True, type=int, help='Approved working-team cap')
     args = parser.parse_args()
-    print(json.dumps(measure(args.log.read_text().splitlines(), parse_time(args.start), parse_time(args.end), args.capacity), indent=2))
+    report = measure(args.log.read_text().splitlines(), parse_time(args.start), parse_time(args.end),
+                     args.capacity, args.attempt_logs)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == '__main__':

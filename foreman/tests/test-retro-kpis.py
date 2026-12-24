@@ -2,6 +2,7 @@
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 spec = importlib.util.spec_from_file_location('retro_kpis', Path(__file__).parents[1] / 'retro-kpis.py')
@@ -45,6 +46,54 @@ class RetroKpisTest(unittest.TestCase):
         self.assertEqual(r['registration_failed_minutes_by_outcome'], {'failed:25': 1})
         self.assertEqual(r['registration_active_minutes'], 1)
         self.assertEqual(r['unknown_minutes'], 7)
+
+
+    def test_attributes_exact_attempt_evidence_without_counting_duplicate_lines(self):
+        with TemporaryDirectory() as folder:
+            logs = Path(folder)
+            (logs / 'app4-abcd-0123456789-aa.log').write_text(
+                'native-gate – (fail) migration 810 > the template and migrated table agree\n'
+                '(fail) migration 810 > the template and migrated table agree\n'
+            )
+            (logs / 'app4-abcd-0123456789-bb.log').write_text(
+                'native-gate – (pass) FORGE frozen evidence > valid output\n'
+                'native-gate – (fail) stable suite > proof\n'
+                '  ^ this test timed out after 5000ms.\n'
+            )
+            lines = [
+                '2026-12-23T23:58:00Z app4-abcd: registration of 0123456789 started detached (pid 12, attempt aa)',
+                '2026-12-24T00:01:00Z app4-abcd registration failed (transient, will retry) rc=25: failure',
+                '2026-12-24T00:02:00Z app4-abcd: registration of 0123456789 started detached (pid 13, attempt bb)',
+                '2026-12-24T00:05:00Z app4-abcd registration failed (transient, will retry) rc=25: failure',
+                '2026-12-24T00:06:00Z app4-efgh: registration of 1234567890 started detached (pid 14, attempt cc)',
+                '2026-12-24T00:07:00Z app4-efgh registration failed (transient, will retry) rc=25: failure',
+            ]
+            r = retro.measure(lines, instant('2026-12-24T00:00:00Z'), instant('2026-12-24T00:08:00Z'), 7, logs)
+            self.assertEqual(r['registration_failed_minutes'], 5)
+            self.assertEqual(r['registration_failed_minutes_by_evidence'], {
+                'migration_810_parity': 1, 'test_timeout': 3, 'attempt_log_unavailable': 1,
+            })
+            self.assertEqual(r['registration_failed_attempts_by_evidence'], {
+                'migration_810_parity': 1, 'test_timeout': 1, 'attempt_log_unavailable': 1,
+            })
+
+    def test_distinguishes_mixed_signatures_from_unknown_failures(self):
+        self.assertEqual(retro.failure_evidence([
+            'native-gate – (fail) FORGE frozen evidence > policy',
+            'native-gate –   ^ this test timed out after 5000ms.',
+        ]), 'multiple_signatures')
+        self.assertEqual(retro.failure_evidence([
+            'native-gate – (pass) FORGE frozen evidence > healthy',
+            '[pre-push] backend tests FAILED — push refused',
+        ]), 'unclassified')
+
+    def test_timeout_and_parity_signatures_require_the_failing_case(self):
+        self.assertEqual(retro.failure_evidence([
+            '(fail) migration 1071: a fixture assertion',
+            '(fail) another suite: timed work',
+            '  ^ this test timed out after 5000ms.',
+            '(fail) migration 810 > refuses a malformed row',
+        ]), 'test_timeout')
 
 
 if __name__ == '__main__':
