@@ -16,6 +16,14 @@ START = re.compile(r'(app4-\w+): registration of (\w+) started detached .*?attem
 FAILED = re.compile(r'(app4-\w+) (?:registration failed[^:]*|refused by factory-land) rc=(\d+)')
 REGISTERED = re.compile(r'(app4-\w+) registered at \w+')
 TEST_TIMEOUT = re.compile(r'\^ this test timed out after \d+ms\.')
+TAP_CASE = re.compile(r'^(ok|not ok) \d+ - (.+)$')
+WEIGHTS_CASE = 'the Misha filter model build copies the pinned weights from the private bucket and refuses another file set'
+RELEASE_CLEANUP_CASE = 'maintained release owns real-worktree cleanup and migration rechecks'
+ACTIVE_CONSUMER_CASES = (
+    'keeps the active unsuppressed control visible to all consumers',
+    'retains intentional pre-provisioning legacy fallback when business_events does not exist (42P01)',
+    'A5 rollback on to off preserves episode visibility and keeps retracted episodes withheld',
+)
 MAX_SAMPLE_SECONDS = 300
 
 
@@ -31,13 +39,26 @@ def failure_evidence(lines):
     """Classify recorded failure signatures without inferring candidate blame."""
     signatures = set()
     failing_case = ''
+    failing_tap_case = ''
     for line in lines:
+        message = line.strip().removeprefix('native-gate – ').strip()
+        tap = TAP_CASE.match(message)
+        if tap:
+            failing_tap_case = tap[2] if tap[1] == 'not ok' else ''
+            if failing_tap_case == RELEASE_CLEANUP_CASE:
+                signatures.add('cloudrun_release_cleanup')
+        if message == '...':
+            failing_tap_case = ''
+        if failing_tap_case == WEIGHTS_CASE and message == '127 !== 0':
+            signatures.add('cloudrun_weights_exit_127')
         if '(fail) ' in line:
             failing_case = line.partition('(fail) ')[2]
             if failing_case.startswith('migration 810') and 'the template and migrated table agree' in failing_case:
                 signatures.add('migration_810_parity')
             if failing_case.startswith('FORGE frozen evidence'):
                 signatures.add('frozen_evidence_assertion')
+            if failing_case.startswith(ACTIVE_CONSUMER_CASES):
+                signatures.add('active_consumer_visibility')
         elif '(pass) ' in line:
             failing_case = ''
         elif TEST_TIMEOUT.search(line):

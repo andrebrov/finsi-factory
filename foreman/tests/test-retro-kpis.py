@@ -96,5 +96,36 @@ class RetroKpisTest(unittest.TestCase):
         ]), 'test_timeout')
 
 
+    def test_records_recurring_native_fixture_signatures_once(self):
+        misha = 'not ok 12 - the Misha filter model build copies the pinned weights from the private bucket and refuses another file set'
+        self.assertEqual(retro.failure_evidence([
+            'native-gate – ' + misha,
+            'native-gate –     127 !== 0',
+            misha,
+            '    127 !== 0',
+        ]), 'cloudrun_weights_exit_127')
+        self.assertEqual(retro.failure_evidence([
+            '(fail) keeps the active unsuppressed control visible to all consumers [7ms]',
+            '(fail) A5 rollback on to off preserves episode visibility and keeps retracted episodes withheld [6.48ms]',
+        ]), 'active_consumer_visibility')
+        self.assertEqual(retro.failure_evidence([
+            misha,
+            '    127 !== 0',
+            'not ok 26 - maintained release owns real-worktree cleanup and migration rechecks',
+        ]), 'multiple_signatures')
+
+    def test_exit_127_requires_the_failing_weights_tap_case(self):
+        name = 'the Misha filter model build copies the pinned weights from the private bucket and refuses another file set'
+        for lines in (
+            ['ok 12 - ' + name, '    127 !== 0'],
+            ['not ok 12 - ' + name, 'not ok 13 - unrelated case', '    127 !== 0'],
+            ['not ok 12 - ' + name, '    2 !== 0'],
+            ['not ok 12 - ' + name, '  ...', '    127 !== 0'],
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(retro.failure_evidence(lines), 'unclassified')
+
+
+
 if __name__ == '__main__':
     unittest.main()
